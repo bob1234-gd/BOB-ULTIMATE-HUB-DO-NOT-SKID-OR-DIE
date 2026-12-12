@@ -1,0 +1,3709 @@
+--[[ Brick Controls v4
+     Pages: 1 = Self, 2 = Target player, 3 = Hands, 4 = Part Filter
+     Keys:  E grab | R release | F explode | T reset | V shoot up | B domain | H hurricane
+]]
+
+-- Executor-safe shared table (some executors give every script its own private _G)
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+if ENV.BrickCtrlCleanup then pcall(ENV.BrickCtrlCleanup) end
+
+-- waits for the game and your player so it also works from autoexec / right after joining
+if not game:IsLoaded() then
+	pcall(function() game.Loaded:Wait() end)
+end
+
+local Players = game:GetService("Players")
+
+do
+	local function has(fn) return type(fn) == "function" end
+	local missing = {}
+	if not has(sethiddenproperty) and not has(setsimulationradius) then
+		missing[#missing + 1] = "simulation-radius boost"
+	end
+	if not has(isnetworkowner) then missing[#missing + 1] = "ownership check (OWN counter is approximate)" end
+	if not has(gethui) then missing[#missing + 1] = "gethui (using CoreGui/PlayerGui instead)" end
+	if #missing > 0 then
+		print("[BrickControls] This executor lacks: " .. table.concat(missing, ", ") .. ". Everything else still works.")
+	end
+end
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+while not player do
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	player = Players.LocalPlayer
+end
+local camera = workspace.CurrentCamera
+local SCAN_INTERVAL = 0.25
+local HAND_POSES = {"Open", "Fist", "Point", "Peace", "Wave"}
+local DOMAIN_MIN_BRICKS = 36
+local FACE_EXPRESSIONS = {"Happy", "Normal", "Mad"}
+local FACE_SWITCH_TIME = 2.5
+
+local running = true
+local conns = {}
+local function connect(signal, fn)
+	local c = signal:Connect(fn)
+	conns[#conns + 1] = c
+	return c
+end
+
+local state = {
+	brickName = "Brick",
+	exactName = true,
+	grabAnyName = true,
+	arrangement = "Ring",
+	movement = "Follow",
+	radius = 14,
+	speed = 1.5,
+	height = 5,
+	count = 100,
+	unlimitedCount = true,
+	orbitDist = 15,
+	grabRadius = 200,
+	pulse = false,
+	stopped = false,
+	currentPage = 1,
+	targetPlayer = nil,
+	handPose = "Open",
+	brickSize = 4,
+	spacing = 0.2,
+	textInput = "HELLO",
+	textCells = {},
+	domainActive = false,
+	faceExpression = "Happy",
+	pull = 8,                 -- 1..10, how hard bricks are yanked into place
+	hurricane = false,        -- arrangement-free chaos mode
+	hurricaneRadius = 50,
+	chaos = 5,                -- 1..10, how wild the hurricane flings
+	leftHandOffset = Vector3.new(-7, 2, -8),
+	rightHandOffset = Vector3.new(7, 2, -8),
+}
+
+---------------------------------------------------------------- fonts for Text
+local FONT_5X5 = {
+	["A"] = {"01110", "10001", "11111", "10001", "10001"},
+	["B"] = {"11110", "10001", "11110", "10001", "11110"},
+	["C"] = {"01111", "10000", "10000", "10000", "01111"},
+	["D"] = {"11110", "10001", "10001", "10001", "11110"},
+	["E"] = {"11111", "10000", "11110", "10000", "11111"},
+	["F"] = {"11111", "10000", "11110", "10000", "10000"},
+	["G"] = {"01111", "10000", "10111", "10001", "01111"},
+	["H"] = {"10001", "10001", "11111", "10001", "10001"},
+	["I"] = {"11111", "00100", "00100", "00100", "11111"},
+	["J"] = {"00111", "00010", "00010", "00010", "01100"},
+	["K"] = {"10001", "10010", "11100", "10010", "10001"},
+	["L"] = {"10000", "10000", "10000", "10000", "11111"},
+	["M"] = {"10001", "11011", "10101", "10001", "10001"},
+	["N"] = {"10001", "11001", "10101", "10011", "10001"},
+	["O"] = {"01110", "10001", "10001", "10001", "01110"},
+	["P"] = {"11110", "10001", "11110", "10000", "10000"},
+	["Q"] = {"01110", "10001", "10101", "10010", "01101"},
+	["R"] = {"11110", "10001", "11110", "10010", "10001"},
+	["S"] = {"01111", "10000", "01110", "00001", "11110"},
+	["T"] = {"11111", "00100", "00100", "00100", "00100"},
+	["U"] = {"10001", "10001", "10001", "10001", "01110"},
+	["V"] = {"10001", "10001", "10001", "01010", "00100"},
+	["W"] = {"10001", "10001", "10101", "11011", "10001"},
+	["X"] = {"10001", "01010", "00100", "01010", "10001"},
+	["Y"] = {"10001", "01010", "00100", "00100", "00100"},
+	["Z"] = {"11111", "00010", "00100", "01000", "11111"},
+	["0"] = {"01110", "10011", "10101", "11001", "01110"},
+	["1"] = {"00100", "01100", "00100", "00100", "01110"},
+	["2"] = {"01110", "10001", "00110", "01000", "11111"},
+	["3"] = {"11110", "00001", "01110", "00001", "11110"},
+	["4"] = {"10010", "10010", "11111", "00010", "00010"},
+	["5"] = {"11111", "10000", "11110", "00001", "11110"},
+	["6"] = {"01111", "10000", "11110", "10001", "01110"},
+	["7"] = {"11111", "00001", "00010", "00100", "00100"},
+	["8"] = {"01110", "10001", "01110", "10001", "01110"},
+	["9"] = {"01110", "10001", "01111", "00001", "11110"},
+	["!"] = {"00100", "00100", "00100", "00000", "00100"},
+	["?"] = {"01110", "10001", "00110", "00000", "00100"},
+	["-"] = {"00000", "00000", "11111", "00000", "00000"},
+	["+"] = {"00000", "00100", "01110", "00100", "00000"},
+	["."] = {"00000", "00000", "00000", "00000", "00100"},
+	[" "] = {"00000", "00000", "00000", "00000", "00000"},
+}
+
+local FONT_3X5 = {
+	["A"] = {"010", "101", "111", "101", "101"},
+	["B"] = {"110", "101", "110", "101", "110"},
+	["C"] = {"111", "100", "100", "100", "111"},
+	["D"] = {"110", "101", "101", "101", "110"},
+	["E"] = {"111", "100", "110", "100", "111"},
+	["F"] = {"111", "100", "110", "100", "100"},
+	["G"] = {"111", "100", "101", "101", "111"},
+	["H"] = {"101", "101", "111", "101", "101"},
+	["I"] = {"111", "010", "010", "010", "111"},
+	["J"] = {"111", "001", "001", "101", "111"},
+	["K"] = {"101", "101", "110", "101", "101"},
+	["L"] = {"100", "100", "100", "100", "111"},
+	["M"] = {"101", "111", "111", "101", "101"},
+	["N"] = {"101", "111", "111", "111", "101"},
+	["O"] = {"111", "101", "101", "101", "111"},
+	["P"] = {"111", "101", "111", "100", "100"},
+	["Q"] = {"111", "101", "101", "111", "001"},
+	["R"] = {"110", "101", "110", "101", "101"},
+	["S"] = {"111", "100", "111", "001", "111"},
+	["T"] = {"111", "010", "010", "010", "010"},
+	["U"] = {"101", "101", "101", "101", "111"},
+	["V"] = {"101", "101", "101", "101", "010"},
+	["W"] = {"101", "101", "111", "111", "101"},
+	["X"] = {"101", "101", "010", "101", "101"},
+	["Y"] = {"101", "101", "010", "010", "010"},
+	["Z"] = {"111", "001", "010", "100", "111"},
+	["0"] = {"111", "101", "101", "101", "111"},
+	["1"] = {"010", "110", "010", "010", "111"},
+	["2"] = {"111", "001", "111", "100", "111"},
+	["3"] = {"111", "001", "111", "001", "111"},
+	["4"] = {"101", "101", "111", "001", "001"},
+	["5"] = {"111", "100", "111", "001", "111"},
+	["6"] = {"111", "100", "111", "101", "111"},
+	["7"] = {"111", "001", "001", "010", "010"},
+	["8"] = {"111", "101", "111", "101", "111"},
+	["9"] = {"111", "101", "111", "001", "111"},
+	["!"] = {"010", "010", "010", "000", "010"},
+	["?"] = {"111", "001", "010", "000", "010"},
+	["-"] = {"000", "000", "111", "000", "000"},
+	["+"] = {"000", "010", "111", "010", "000"},
+	["."] = {"000", "000", "000", "000", "010"},
+	[" "] = {"000", "000", "000", "000", "000"},
+}
+
+local function buildCellsFromFont(clean, font, charW)
+	local cells = {}
+	local charH, gap = 5, 1
+	local stepX = charW + gap
+	local totalW = #clean * stepX - gap
+	local startX = -totalW / 2
+	local startY = charH / 2
+
+	for cIdx = 1, #clean do
+		local ch = clean:sub(cIdx, cIdx)
+		local glyph = font[ch] or font["?"]
+		local baseX = startX + (cIdx - 1) * stepX
+		for row = 1, charH do
+			local line = glyph[row]
+			for col = 1, charW do
+				if line:sub(col, col) == "1" then
+					cells[#cells + 1] = {gx = baseX + (col - 0.5), gy = startY - (row - 0.5)}
+				end
+			end
+		end
+	end
+	if #cells == 0 then cells[1] = {gx = 0, gy = 0} end
+	return cells
+end
+
+local function rebuildTextCells(str, availableBricks)
+	local clean = tostring(str or ""):upper():sub(1, 30):match("^%s*(.-)%s*$") or ""
+	if clean == "" then clean = "A" end
+	local full = buildCellsFromFont(clean, FONT_5X5, 5)
+	-- not enough bricks for the big font? use the compact one
+	if availableBricks and availableBricks > 0 and #full > availableBricks then
+		state.textCells = buildCellsFromFont(clean, FONT_3X5, 3)
+	else
+		state.textCells = full
+	end
+end
+
+rebuildTextCells(state.textInput)
+
+---------------------------------------------------------------- core data
+local entries = {}
+local held = {}
+local found = {}
+local blacklist = {}
+local originalCFrames = setmetatable({}, {__mode = "k"})
+local active = false
+local actionRunning = false
+local draggingWorldTarget = false
+local customTargetPos = nil
+local angle, waveTime, faceTimer, faceIdx = 0, 0, 0, 1
+local ownedCount = 0
+local textKey = nil
+local lastArrangement = "Ring" -- what to go back to when Hurricane is switched off
+
+-- Parasitic Worm state
+local wormHeadPos, wormNodes = nil, {}
+local wormCoil, wormCoilTimer, wormTargetName = false, 0, ""
+
+-- Wild Tornado state
+local tornadoPos, tornadoWrap, tornadoTimer = nil, false, 0
+local tornadoTargetName, tornadoDone, tornadoCurrent = "", {}, nil
+
+-- Marching Block state
+local marchPhase = 0
+local marchAction = "Mirror"
+local marchNotOneStud = false
+
+
+-- Anti-Glitch / Void-Fling Recovery (saves last safe CFrame and snaps back if flung/glitched far up or out)
+local lastSafeCFrame = nil
+local GLITCH_HEIGHT_DELTA = 140
+local GLITCH_DIST_DELTA = 220
+local GLITCH_VEL_LIMIT = 450
+
+local updateStatus = function() end
+local updateHandPad = function() end
+local syncControls = {}
+
+local function getMax()
+	return state.unlimitedCount and math.huge or state.count
+end
+
+local function currentRadius()
+	return state.hurricane and state.hurricaneRadius or state.grabRadius
+end
+
+-- Best-effort network ownership grab. A client can't force it, but a huge simulation radius
+-- (plus keeping parts awake and close to the character) makes the server hand parts to us.
+local function boostSimulationRadius()
+	pcall(function()
+		if sethiddenproperty then
+			sethiddenproperty(player, "SimulationRadius", 1e9)
+			sethiddenproperty(player, "MaxSimulationRadius", 1e9)
+		end
+		if setsimulationradius then setsimulationradius(1e9, 1e9) end
+	end)
+	pcall(function() settings().Physics.AllowSleep = false end)
+end
+
+local function ownsPart(part)
+	if isnetworkowner then
+		local ok, r = pcall(isnetworkowner, part)
+		if ok then return r end
+	end
+	local ok, age = pcall(function() return part.ReceiveAge end)
+	return ok and age == 0
+end
+
+local function getRoot()
+	local c = player.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getSubjectRoot()
+	if state.currentPage == 2 and state.targetPlayer and state.targetPlayer.Character then
+		local r = state.targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if r then return r end
+	end
+	return getRoot()
+end
+
+local function bodyRotCF(root)
+	return root.CFrame.Rotation
+end
+
+local function isCharacterPart(part)
+	local model = part:FindFirstAncestorOfClass("Model")
+	while model do
+		if Players:GetPlayerFromCharacter(model) then return true end
+		-- Exclude client-sided / in-game `;clones` command character models (rigs with a Humanoid/Head/Torso or Clone name)
+		if model:FindFirstChildOfClass("Humanoid") then return true end
+		local mn = model.Name:lower()
+		if mn == "clone" or mn:find("clone", 1, true) then
+			if model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso") or model:FindFirstChild("UpperTorso") then
+				return true
+			end
+		end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+	local pn = part.Name:lower()
+	if pn == "clone" or pn:find("clone", 1, true) then
+		return true
+	end
+	return false
+end
+
+for _, n in ipairs({"BrickFrame", "BrickTargetMarker"}) do
+	local old = workspace:FindFirstChild(n)
+	if old then old:Destroy() end
+end
+
+local frame = Instance.new("Part")
+frame.Name = "BrickFrame"
+frame.Size = Vector3.new(1, 1, 1)
+frame.Transparency = 1
+frame.CanCollide, frame.CanTouch, frame.CanQuery = false, false, false
+frame.Anchored = true
+frame.Parent = workspace
+
+local targetMarker = Instance.new("Part")
+targetMarker.Name = "BrickTargetMarker"
+targetMarker.Shape = Enum.PartType.Ball
+targetMarker.Size = Vector3.new(3.5, 3.5, 3.5)
+targetMarker.Material = Enum.Material.Neon
+targetMarker.Color = Color3.fromRGB(70, 210, 255)
+targetMarker.Transparency = 1
+targetMarker.CanCollide, targetMarker.CanTouch, targetMarker.CanQuery = false, false, false
+targetMarker.Anchored = true
+targetMarker.Parent = workspace
+
+local function placeMode()
+	return state.currentPage ~= 3 and not state.hurricane and state.movement == "Drag / Place"
+end
+
+local function updateMarker()
+	targetMarker.Transparency = (placeMode() and active) and 0.35 or 1
+	if placeMode() and not customTargetPos then
+		local root = getSubjectRoot()
+		if root then
+			customTargetPos = root.Position + root.CFrame.LookVector * 18 + bodyRotCF(root).UpVector * state.height
+			targetMarker.Position = customTargetPos
+		end
+	end
+end
+
+local function raycastWorldPos(screenPos)
+	camera = workspace.CurrentCamera
+	if not camera then return nil end
+	local ray = camera:ViewportPointToRay(screenPos.X, screenPos.Y)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = {frame, targetMarker}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character then ignore[#ignore + 1] = p.Character end
+	end
+	for _, e in ipairs(entries) do ignore[#ignore + 1] = e.part end
+	params.FilterDescendantsInstances = ignore
+	local hit = workspace:Raycast(ray.Origin, ray.Direction * 600, params)
+	if hit then return hit.Position + Vector3.new(0, state.height, 0) end
+	return ray.Origin + ray.Direction * 60
+end
+
+---------------------------------------------------------------- scanning
+local overlap = OverlapParams.new()
+overlap.FilterType = Enum.RaycastFilterType.Exclude
+overlap.FilterDescendantsInstances = {frame, targetMarker}
+
+local function nameMatches(part)
+	if state.grabAnyName then return true end
+	local n, t = part.Name:lower(), state.brickName:lower()
+	if state.exactName then return n == t end
+	return n:find(t, 1, true) ~= nil
+end
+
+local function isOwnedByMe(part)
+	if not part or not part.Parent then return false end
+	-- Check common Roblox ownership attributes / ObjectValues / Name tags on the part or its parent model
+	local uid = player.UserId
+	local uname = player.Name:lower()
+	local dname = player.DisplayName:lower()
+
+	local function checkInstance(inst)
+		if not inst then return false end
+		for _, attr in ipairs({"Owner", "OwnerId", "UserId", "Player", "Creator", "Builder", "PlacedBy"}) do
+			local v = inst:GetAttribute(attr)
+			if v ~= nil then
+				if type(v) == "number" and v == uid then return true end
+				if type(v) == "string" then
+					local vl = v:lower()
+					if vl == uname or vl == dname or vl == tostring(uid) then return true end
+				end
+			end
+		end
+		for _, child in ipairs(inst:GetChildren()) do
+			local cn = child.Name:lower()
+			if cn == "owner" or cn == "creator" or cn == "player" or cn == "userid" or cn == "ownerid" or cn == "placedby" then
+				if child:IsA("ObjectValue") and child.Value == player then return true end
+				if child:IsA("IntValue") or child:IsA("NumberValue") then
+					if child.Value == uid then return true end
+				end
+				if child:IsA("StringValue") then
+					local vl = child.Value:lower()
+					if vl == uname or vl == dname or vl == tostring(uid) then return true end
+				end
+			end
+		end
+		return false
+	end
+
+	if checkInstance(part) then return true end
+	local parentModel = part.Parent
+	while parentModel and parentModel ~= workspace do
+		if checkInstance(parentModel) then return true end
+		local pn = parentModel.Name:lower()
+		if pn:find(uname, 1, true) or pn:find(tostring(uid), 1, true) then
+			return true
+		end
+		parentModel = parentModel.Parent
+	end
+
+	-- Fallback to network ownership if the game doesn't tag parts with owner values
+	return ownsPart(part)
+end
+
+local function isValidBrick(part)
+	if part:IsA("Terrain") or part.Anchored then return false end
+	local rootPart = part.AssemblyRootPart
+	if rootPart and rootPart.Anchored then return false end
+	if not nameMatches(part) then return false end
+	if isCharacterPart(part) then return false end
+	if state.arrangement == "Marching Block" and not isOwnedByMe(part) then
+		return false
+	end
+	return true
+end
+
+local function scan()
+	table.clear(found)
+	local root = getRoot()
+	if not root then return end
+	local now = os.clock()
+	for part, expire in pairs(blacklist) do
+		if now >= expire or not part.Parent then blacklist[part] = nil end
+	end
+	local pos = root.Position
+	local okQuery, parts = pcall(function()
+		return workspace:GetPartBoundsInRadius(pos, currentRadius(), overlap)
+	end)
+	if not okQuery or type(parts) ~= "table" then
+		-- fallback for environments where the spatial query is unavailable
+		parts = {}
+		for _, d in ipairs(workspace:GetDescendants()) do
+			if d:IsA("BasePart") then parts[#parts + 1] = d end
+		end
+	end
+	local maxDist = currentRadius()
+	for _, part in ipairs(parts) do
+		if not blacklist[part] and isValidBrick(part) then
+			local d = (part.Position - pos).Magnitude
+			if d <= maxDist then
+				found[#found + 1] = {part = part, dist = d}
+			end
+		end
+	end
+	table.sort(found, function(a, b) return a.dist < b.dist end)
+end
+
+---------------------------------------------------------------- arrangements
+local segs, segTotal = {}, 0
+local function seg(a, b)
+	local len = (b - a).Magnitude
+	segs[#segs + 1] = {a = a, b = b, len = len}
+	segTotal += len
+end
+for k = 0, 11 do
+	local a1, a2 = k / 12 * math.pi * 2, (k + 1) / 12 * math.pi * 2
+	seg(Vector3.new(math.cos(a1) * 1.5, 8 + math.sin(a1) * 1.5, 0),
+		Vector3.new(math.cos(a2) * 1.5, 8 + math.sin(a2) * 1.5, 0))
+end
+seg(Vector3.new(0, 6.5, 0), Vector3.new(0, 3, 0))
+seg(Vector3.new(0, 6, 0), Vector3.new(-3.5, 3.5, 0))
+seg(Vector3.new(0, 6, 0), Vector3.new(3.5, 3.5, 0))
+seg(Vector3.new(0, 3, 0), Vector3.new(-2, 0, 0))
+seg(Vector3.new(0, 3, 0), Vector3.new(2, 0, 0))
+
+local pc = {
+	Vector3.new(-1, -0.7, -1), Vector3.new(1, -0.7, -1),
+	Vector3.new(1, -0.7, 1), Vector3.new(-1, -0.7, 1),
+}
+local apex = Vector3.new(0, 1.1, 0)
+local pyrEdges = {
+	{pc[1], pc[2]}, {pc[2], pc[3]}, {pc[3], pc[4]}, {pc[4], pc[1]},
+	{pc[1], apex}, {pc[2], apex}, {pc[3], apex}, {pc[4], apex},
+}
+
+local function getDetectedBrickSize()
+	if #entries == 0 then
+		return math.max(0.5, state.brickSize or 4)
+	end
+	local sum = 0
+	local count = 0
+	for _, e in ipairs(entries) do
+		local p = e.part
+		if p and p.Parent then
+			local s = p.Size
+			local avgDim = (s.X + s.Y + s.Z) / 3
+			if avgDim > 0.05 then
+				sum += avgDim
+				count += 1
+			end
+		end
+	end
+	if count == 0 then
+		return math.max(0.5, state.brickSize or 4)
+	end
+	return math.max(0.5, sum / count)
+end
+
+local function spacing(r)
+	local detectedSize = getDetectedBrickSize()
+	return math.max(0.5, detectedSize + state.spacing) * (r / 14)
+end
+
+local arrangements = {
+	["Ring"] = function(i, n, r)
+		local a = i / n * math.pi * 2
+		return Vector3.new(math.cos(a) * r, 0, math.sin(a) * r)
+	end,
+	["Vertical Ring"] = function(i, n, r)
+		local a = i / n * math.pi * 2
+		return Vector3.new(math.cos(a) * r, math.sin(a) * r, 0)
+	end,
+	["Sphere"] = function(i, n, r)
+		local y = 1 - 2 * (i - 0.5) / n
+		local rad = math.sqrt(math.max(0, 1 - y * y))
+		local th = i * 2.3999632
+		return Vector3.new(math.cos(th) * rad * r, y * r, math.sin(th) * rad * r)
+	end,
+	["Tornado"] = function(i, n, r)
+		local t = i / n
+		local a = t * math.pi * 10
+		local cr = (0.15 + t * 0.85) * r
+		return Vector3.new(math.cos(a) * cr, (t - 0.3) * r * 2.2, math.sin(a) * cr)
+	end,
+	["DNA Helix"] = function(i, n, r)
+		local strand = (i % 2 == 0) and 1 or -1
+		local t = math.ceil(i / 2) / math.max(1, math.ceil(n / 2))
+		local a = t * math.pi * 4 + (strand == 1 and 0 or math.pi)
+		return Vector3.new(math.cos(a) * r * 0.6, (t - 0.5) * r * 2.5, math.sin(a) * r * 0.6)
+	end,
+	["Cube Grid"] = function(i, n, r)
+		local s = math.max(1, math.ceil(n ^ (1 / 3)))
+		local idx = i - 1
+		local x, y, z = idx % s, math.floor(idx / s) % s, math.floor(idx / (s * s))
+		local off = (s - 1) / 2
+		local sc = (s > 1) and (r * 1.4 / (s - 1)) or 0
+		return Vector3.new((x - off) * sc, (y - off) * sc, (z - off) * sc)
+	end,
+	["Pyramid"] = function(i, n, r)
+		local t = ((i - 0.5) / n) * #pyrEdges
+		local idx = math.clamp(math.floor(t) + 1, 1, #pyrEdges)
+		local e = pyrEdges[idx]
+		return e[1]:Lerp(e[2], t - (idx - 1)) * r
+	end,
+	["Atom"] = function(i, n, r)
+		local ring = i % 3
+		local perRing = math.max(1, math.floor(n / 3))
+		local a = (math.floor((i - 1) / 3) / perRing) * math.pi * 2
+		local p = Vector3.new(math.cos(a) * r, 0, math.sin(a) * r)
+		return CFrame.Angles(math.rad(60), ring * (math.pi / 3), math.rad(25)):PointToWorldSpace(p)
+	end,
+	["Crown"] = function(i, n, r)
+		local a = (i / n) * math.pi * 2
+		local wave = math.abs(math.sin(a * 3))
+		local y = (wave ^ 1.4) * (r * 0.75) - (r * 0.25)
+		local flare = r * (0.85 + wave * 0.22)
+		return Vector3.new(math.cos(a) * flare, y, math.sin(a) * flare)
+	end,
+	["Wings"] = function(i, n, r)
+		local sd = (i % 2 == 0) and 1 or -1
+		local t = math.ceil(i / 2) / math.max(1, math.ceil(n / 2))
+		local arch = math.sin(t * math.pi) * (r * 0.85) + (t * r * 0.25)
+		return Vector3.new(sd * (2 + t * r * 1.5), arch - (r * 0.2), t * r * 0.65)
+	end,
+	["Hourglass"] = function(i, n, r)
+		local t = (i - 0.5) / n
+		local y = (t - 0.5) * 2
+		local cr = (0.12 + math.abs(y) * 0.88) * r
+		local a = t * math.pi * 8
+		return Vector3.new(math.cos(a) * cr, y * r * 1.2, math.sin(a) * cr)
+	end,
+	["Shield Wall"] = function(i, n, r)
+		local cols = math.max(1, math.ceil(math.sqrt(n * 1.6)))
+		local rows = math.max(1, math.ceil(n / cols))
+		local idx = i - 1
+		local c, rw = idx % cols, math.floor(idx / cols)
+		local u = (cols > 1) and (c / (cols - 1) - 0.5) or 0
+		local v = (rows > 1) and (rw / (rows - 1) - 0.5) or 0
+		local arc = u * (math.pi * 0.65)
+		return Vector3.new(math.sin(arc) * r, v * r * 1.1, -math.cos(arc) * r)
+	end,
+	["Heart"] = function(i, n, r)
+		local t = (i / n) * math.pi * 2
+		local x = 16 * (math.sin(t) ^ 3)
+		local y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
+		return Vector3.new(x / 16 * r, (y / 16 * r) + (r * 0.2), 0)
+	end,
+	["Star"] = function(i, n, r)
+		local total = 10
+		local t = ((i - 1) / n) * total
+		local idx = math.floor(t)
+		local function vert(k)
+			local a = (k / total) * math.pi * 2 - math.pi / 2
+			local rad = (k % 2 == 0) and r or (r * 0.42)
+			return Vector3.new(math.cos(a) * rad, math.sin(a) * rad, 0)
+		end
+		return vert(idx):Lerp(vert(idx + 1), t - idx)
+	end,
+	["Spiral"] = function(i, n, r)
+		local t = i / n
+		local a = t * math.pi * 6
+		return Vector3.new(math.cos(a) * r, (t - 0.5) * r * 2, math.sin(a) * r)
+	end,
+	["Stick Man"] = function(i, n, r)
+		local d = (i - 0.5) / n * segTotal
+		for _, s in ipairs(segs) do
+			if d <= s.len then
+				return (s.a:Lerp(s.b, d / s.len) - Vector3.new(0, 4, 0)) * (r / 6)
+			end
+			d -= s.len
+		end
+		return Vector3.zero
+	end,
+}
+
+local arrangementNames = {
+	"Ring", "Vertical Ring", "Sphere", "Tornado",
+	"DNA Helix", "Cube Grid", "Pyramid", "Atom",
+	"Crown", "Wings", "Hourglass", "Shield Wall",
+	"Heart", "Star", "Spiral", "Stick Man",
+	"Floor Grid", "Wall", "Honeycomb", "Disc Floor",
+	"Staircase", "Spiral Stairs", "Step Pyramid", "Round Tower",
+	"Dome", "Text", "Shrine", "Face", "Parasitic Worm", "Wild Tornado", "Hurricane", "Marching Block",
+}
+
+arrangements["Floor Grid"] = function(i, n, r)
+	local S = spacing(r)
+	local cols = math.max(1, math.ceil(math.sqrt(n)))
+	local rows = math.ceil(n / cols)
+	local idx = i - 1
+	return Vector3.new(((idx % cols) - (cols - 1) / 2) * S, 0, (math.floor(idx / cols) - (rows - 1) / 2) * S), CFrame.new()
+end
+
+arrangements["Wall"] = function(i, n, r)
+	local S = spacing(r)
+	local cols = math.max(1, math.ceil(math.sqrt(n * 1.5)))
+	local rows = math.ceil(n / cols)
+	local idx = i - 1
+	local x = ((idx % cols) - (cols - 1) / 2) * S
+	local y = ((rows - 1) / 2 - math.floor(idx / cols)) * S
+	return Vector3.new(x, y, -r), CFrame.Angles(math.rad(90), 0, 0)
+end
+
+arrangements["Honeycomb"] = function(i, n, r)
+	local S = spacing(r)
+	local cols = math.max(1, math.ceil(math.sqrt(n)))
+	local rows = math.ceil(n / cols)
+	local idx = i - 1
+	local row = math.floor(idx / cols)
+	local x = ((idx % cols) - (cols - 1) / 2) * S + (row % 2) * S / 2 - S / 4
+	local z = (row - (rows - 1) / 2) * S * 0.87
+	return Vector3.new(x, 0, z), CFrame.new()
+end
+
+arrangements["Disc Floor"] = function(i, n, r)
+	local S = spacing(r)
+	if i == 1 then return Vector3.zero, CFrame.new() end
+	local k, idx = 1, i - 1
+	while true do
+		local m = 6 * k
+		if idx <= m then
+			local a = (idx / m) * math.pi * 2
+			return Vector3.new(math.cos(a) * k * S, 0, math.sin(a) * k * S), CFrame.Angles(0, -a, 0)
+		end
+		idx -= m
+		k += 1
+	end
+end
+
+arrangements["Staircase"] = function(i, n, r)
+	local S = spacing(r)
+	local cols = math.max(1, math.ceil(math.sqrt(n / 2)))
+	local steps = math.ceil(n / cols)
+	local idx = i - 1
+	local step = math.floor(idx / cols) - (steps - 1) / 2
+	local x = ((idx % cols) - (cols - 1) / 2) * S
+	return Vector3.new(x, step * S * 0.5, -step * S), CFrame.new()
+end
+
+arrangements["Spiral Stairs"] = function(i, n, r)
+	local S = spacing(r)
+	local perTurn = math.max(6, math.floor(2 * math.pi * r / S))
+	local t = (i - 1) / perTurn
+	local a = t * math.pi * 2
+	local totalH = (n / perTurn) * S * 1.5
+	return Vector3.new(math.cos(a) * r, t * S * 1.5 - totalH / 2, math.sin(a) * r), CFrame.Angles(0, -a, 0)
+end
+
+arrangements["Step Pyramid"] = function(i, n, r)
+	local S = spacing(r)
+	local b = 1
+	while b * (b + 1) * (2 * b + 1) / 6 < n do b += 1 end
+	local idx, s, layer = i - 1, b, 0
+	while s > 1 and idx >= s * s do
+		idx -= s * s
+		s -= 1
+		layer += 1
+	end
+	local x = ((idx % s) - (s - 1) / 2) * S
+	local z = (math.floor(idx / s) - (s - 1) / 2) * S
+	return Vector3.new(x, (layer - (b - 1) / 2) * S, z), CFrame.new()
+end
+
+arrangements["Round Tower"] = function(i, n, r)
+	local S = spacing(r)
+	local perRing = math.max(4, math.floor(2 * math.pi * r / S))
+	local idx = i - 1
+	local ring = math.floor(idx / perRing)
+	local rings = math.ceil(n / perRing)
+	local a = ((idx % perRing) + (ring % 2) * 0.5) / perRing * math.pi * 2
+	local pos = Vector3.new(math.cos(a) * r, (ring - (rings - 1) / 2) * S, math.sin(a) * r)
+	return pos, CFrame.lookAt(pos, Vector3.new(0, pos.Y, 0)) - pos
+end
+
+arrangements["Dome"] = function(i, n, r)
+	local y = (i - 0.5) / n
+	local rad = math.sqrt(math.max(0, 1 - y * y))
+	local th = i * 2.3999632
+	return Vector3.new(math.cos(th) * rad * r, y * r - r * 0.3, math.sin(th) * rad * r)
+end
+
+-- Text: pixel letters on a wall in front of you (readable from behind your character)
+arrangements["Text"] = function(i, n, r)
+	local cells = state.textCells
+	if #cells == 0 then return Vector3.zero, CFrame.Angles(0, math.pi, 0) end
+	local blkSize = getDetectedBrickSize()
+	local S = math.max(blkSize * 0.85, blkSize + state.spacing, spacing(r) * 0.85)
+	local idx = ((i - 1) % #cells) + 1
+	local cell = cells[idx]
+	local layer = math.floor((i - 1) / #cells)
+	local rawPos = Vector3.new(cell.gx * S, cell.gy * S, -r * 0.5 - layer * S)
+	-- Turn the entire text block 180 degrees around Y as one unit
+	local turnedPos = CFrame.Angles(0, math.pi, 0):PointToWorldSpace(rawPos)
+	return turnedPos, CFrame.Angles(0, math.pi, 0)
+end
+
+arrangements["Shrine"] = function(i, n, r)
+	local blkSize = getDetectedBrickSize()
+	local step = math.max(blkSize + state.spacing, blkSize * 1.05)
+	local domeR = math.max(step * 2.4, r)
+	local shellCount = math.min(n, math.max(12, math.floor(n * 0.70)))
+
+	if i <= shellCount then
+		local u = (i - 0.5) / shellCount
+		local sinPhi = math.clamp(1 - u * 0.88, 0.12, 1)
+		local cosPhi = math.sqrt(math.max(0, 1 - sinPhi * sinPhi))
+		local theta = i * 2.3999632
+		local pos = Vector3.new(math.cos(theta) * cosPhi * domeR, sinPhi * domeR - step * 0.6, math.sin(theta) * cosPhi * domeR)
+		return pos, CFrame.lookAt(pos, Vector3.zero) - pos
+	end
+
+	local innerIdx = i - shellCount
+	local innerR = domeR * 0.65
+	local a = innerIdx * 2.3999632 + angle * 2.2
+	local rad = ((innerIdx * 37) % 100) / 100 * innerR
+	local y = math.abs(math.sin(innerIdx * 1.7 + angle * 3)) * innerR
+	return Vector3.new(math.cos(a) * rad, y, math.sin(a) * rad), CFrame.new()
+end
+
+local FACE_FEATURES = {
+	["Happy"] = {
+		{-1.4, 0.9}, {1.4, 0.9},
+		{-2.1, 2.0}, {-0.9, 2.2}, {0.9, 2.2}, {2.1, 2.0},
+		{-2.0, -0.5}, {-1.0, -1.2}, {0.0, -1.4}, {1.0, -1.2}, {2.0, -0.5},
+	},
+	["Normal"] = {
+		{-1.4, 0.9}, {1.4, 0.9},
+		{-2.1, 2.0}, {-0.9, 2.0}, {0.9, 2.0}, {2.1, 2.0},
+		{-1.9, -1.0}, {-0.95, -1.0}, {0.0, -1.0}, {0.95, -1.0}, {1.9, -1.0},
+	},
+	["Mad"] = {
+		{-1.4, 0.9}, {1.4, 0.9},
+		{-2.1, 2.3}, {-0.8, 1.6}, {0.8, 1.6}, {2.1, 2.3},
+		{-2.0, -1.5}, {-1.0, -0.8}, {0.0, -0.6}, {1.0, -0.8}, {2.0, -1.5},
+	},
+}
+
+arrangements["Face"] = function(i, n, r)
+	local S = 1.65 * math.clamp(r / 14, 0.65, 1.8)
+	local features = FACE_FEATURES[state.faceExpression] or FACE_FEATURES["Happy"]
+	local coreCount = #features
+	local outerCount = math.max(0, n - coreCount)
+	local faceR = 3.5 * S
+	local floatY = faceR + 4.5
+
+	if i <= coreCount then
+		local pt = features[i]
+		return Vector3.new(pt[1] * S, pt[2] * S + floatY, 0), CFrame.new()
+	end
+	local a = ((i - coreCount) / math.max(1, outerCount)) * math.pi * 2
+	return Vector3.new(math.cos(a) * faceR, math.sin(a) * faceR + floatY, 0), CFrame.new()
+end
+
+-- placeholders: positions for these live modes are driven in Heartbeat
+arrangements["Parasitic Worm"] = function(i) return Vector3.new(0, 0, i * 2.5), CFrame.new() end
+arrangements["Wild Tornado"] = function(i, n, r)
+	local t = i / math.max(1, n)
+	local a = t * math.pi * 8
+	local cr = (0.2 + t * 0.8) * r
+	return Vector3.new(math.cos(a) * cr, (t - 0.5) * r * 1.6, math.sin(a) * cr), CFrame.new()
+end
+arrangements["Marching Block"] = function(i, n, r)
+	return Vector3.new(0, i * 2, 0), CFrame.new()
+end
+
+-- Hurricane has no fixed shape (its motion is driven live by updateHurricane); this is just a safe fallback
+arrangements["Hurricane"] = function(i, n, r)
+	return arrangements["Ring"](i, n, r)
+end
+
+---------------------------------------------------------------- hands
+local function handPoint(slot, total, scale, isLeft, pose, wave)
+	local side = isLeft and -1 or 1
+	local palmW, palmH, fingerLen = 1.3 * scale, 1.4 * scale, 3.2 * scale
+	local palmCount = math.max(2, math.floor(total * 0.25))
+	local waveRot = CFrame.Angles(0, 0, wave * 0.45)
+
+	if slot <= palmCount then
+		local cols = 2
+		local rows = math.max(1, math.ceil(palmCount / cols))
+		local idx = slot - 1
+		local u = ((idx % cols) / (cols - 1)) - 0.5
+		local v = (math.floor(idx / cols) / math.max(1, rows - 1)) - 0.5
+		local p = Vector3.new(u * palmW, v * palmH, 0)
+		return pose == "Wave" and waveRot:PointToWorldSpace(p) or p
+	end
+
+	local fIdx = slot - palmCount - 1
+	local finger = fIdx % 5
+	local perFinger = math.max(1, math.floor((total - palmCount) / 5))
+	local prog = math.clamp((math.floor(fIdx / 5) + 0.5) / perFinger, 0, 1)
+
+	local ext, spread, extraY = 1.0, (finger - 2) * 0.12 * scale, 0
+	if pose == "Fist" then
+		ext = 0.18
+	elseif pose == "Point" then
+		ext = (finger == 1) and 1.15 or 0.18
+	elseif pose == "Peace" then
+		if finger == 1 or finger == 2 then
+			ext = 1.1
+			spread = (finger == 1 and -1 or 1) * 0.28 * scale
+		else
+			ext = 0.18
+		end
+	elseif pose == "Wave" then
+		ext = 0.95
+		spread = (finger - 2) * 0.14 * scale
+		extraY = math.sin(wave * 2.2 - finger * 0.4) * 0.25 * scale
+	end
+
+	local pos
+	if finger == 0 then
+		pos = Vector3.new(
+			side * (palmW * 0.65 + prog * fingerLen * 0.55 * ext),
+			-palmH * 0.1 + prog * fingerLen * 0.45 * ext + extraY,
+			-prog * fingerLen * 0.35 * (1 - ext * 0.5))
+	else
+		local fNorm = (finger - 2.5) / 1.5
+		local lenMult = (finger == 2) and 1.05 or ((finger == 1 or finger == 3) and 0.92 or 0.72)
+		local reach = prog * fingerLen * lenMult
+		pos = Vector3.new(
+			side * (fNorm * palmW * 0.48) + spread,
+			palmH * 0.5 + reach * ext + extraY,
+			-reach * (1 - ext) * 0.85)
+	end
+	return pose == "Wave" and waveRot:PointToWorldSpace(pos) or pos
+end
+
+local function layout(scaleOverride)
+	local n = #entries
+	if n == 0 or state.hurricane then return end
+	local r = scaleOverride or state.radius
+
+	if state.currentPage == 3 then
+		local leftCount = math.max(1, math.floor(n / 2))
+		local rightCount = math.max(1, n - leftCount)
+		local hs = math.clamp(r / 14, 0.45, 3.2)
+		for i, e in ipairs(entries) do
+			local p
+			if i <= leftCount then
+				p = state.leftHandOffset + handPoint(i, leftCount, hs, true, state.handPose, waveTime)
+			else
+				p = state.rightHandOffset + handPoint(i - leftCount, rightCount, hs, false, state.handPose, waveTime)
+			end
+			e.a1.CFrame = CFrame.new(p)
+		end
+		return
+	end
+
+	if state.arrangement == "Parasitic Worm" or state.arrangement == "Wild Tornado" or state.arrangement == "Marching Block" then return end
+
+	if state.arrangement == "Text" then
+		local key = state.textInput .. "|" .. n
+		if key ~= textKey then
+			textKey = key
+			rebuildTextCells(state.textInput, n)
+		end
+	end
+
+	local effectiveR = r
+	if state.arrangement == "Shrine" and n < DOMAIN_MIN_BRICKS then
+		effectiveR = r * math.clamp(n / DOMAIN_MIN_BRICKS, 0.55, 1)
+	end
+
+	local root = getSubjectRoot()
+	local charRot = root and bodyRotCF(root) or CFrame.new()
+	local frontRot = CFrame.lookAt(Vector3.zero, -Vector3.zAxis, Vector3.yAxis).Rotation
+	local fn = arrangements[state.arrangement]
+	for i, e in ipairs(entries) do
+		local pos, rot = fn(i, n, effectiveR)
+		if rot then
+			e.a1.CFrame = CFrame.new(pos) * charRot * rot
+		else
+			-- Orient each brick's front (-Z) toward the character's forward facing direction
+			e.a1.CFrame = CFrame.new(pos) * charRot * frontRot
+		end
+	end
+end
+
+---------------------------------------------------------------- brick control
+local ZERO_WEIGHT = PhysicalProperties.new(0.01, 0, 0, 0, 0)
+
+local function randomUnit()
+	local v = Vector3.new(math.random(-100, 100), math.random(-100, 100), math.random(-100, 100))
+	if v.Magnitude < 1 then return Vector3.yAxis end
+	return v.Unit
+end
+
+local function newHurricaneParams()
+	return {
+		phase = math.random() * math.pi * 2,
+		rad = 0.1 + math.random() * 0.9,
+		h = -0.15 + math.random() * 1.1,
+		speedMul = 0.6 + math.random() * 2.4,
+		wob = 1 + math.random() * 3,
+		vs = 1 + math.random() * 2.5,
+		spin = (math.random() < 0.5 and -1 or 1) * (2 + math.random() * 8),
+		nextFling = os.clock() + math.random() * 2,
+		flingStart = 0, flingUntil = 0,
+		flingDir = Vector3.yAxis, flingLen = 0.6,
+	}
+end
+
+local function destroyEntry(e)
+	for _, k in ipairs({"a0", "a1", "pos", "ori"}) do
+		if e[k] then e[k]:Destroy() end
+	end
+	local p = e.part
+	if p and p.Parent then
+		p.CanCollide = e.collide
+		p.CanTouch = e.touch
+		p.Massless = e.massless
+		p.CustomPhysicalProperties = e.props
+	end
+end
+
+local function removeEntryAt(i)
+	local e = table.remove(entries, i)
+	if e.part then held[e.part] = nil end
+	destroyEntry(e)
+end
+
+local function resetWorldModes()
+	wormHeadPos = nil
+	table.clear(wormNodes)
+	wormCoil, wormCoilTimer = false, 0
+	tornadoPos, tornadoWrap, tornadoTimer, tornadoCurrent = nil, false, 0, nil
+	table.clear(tornadoDone)
+	marchPhase = 0
+	marchAction = "Mirror"
+	marchNotOneStud = false
+
+end
+
+local function clearAll()
+	for _, e in ipairs(entries) do destroyEntry(e) end
+	entries, held = {}, {}
+	table.clear(blacklist)
+	resetWorldModes()
+	ownedCount = 0
+	updateStatus()
+end
+
+local function addBrick(part)
+	if part and part.Parent and part:IsA("BasePart") then
+		local s = part.Size
+		local avgDim = (s.X + s.Y + s.Z) / 3
+		if avgDim > 0.05 then
+			state.brickSize = math.floor(avgDim * 10 + 0.5) / 10
+		end
+	end
+	if not originalCFrames[part] then originalCFrames[part] = part.CFrame end
+
+	for _, c in ipairs(part:GetChildren()) do
+		if c.Name == "BrickCtrlAttachment" or c.Name == "BrickCtrlPos" or c.Name == "BrickCtrlOri" then
+			c:Destroy()
+		end
+	end
+
+	local e = {
+		part = part,
+		collide = part.CanCollide,
+		touch = part.CanTouch,
+		massless = part.Massless,
+		props = part.CustomPhysicalProperties,
+		grabTime = os.clock(),
+		hp = newHurricaneParams(),
+	}
+
+	part.CanCollide = false
+	part.CanTouch = false
+	part.Massless = true
+	part.CustomPhysicalProperties = ZERO_WEIGHT
+
+	e.a0 = Instance.new("Attachment")
+	e.a0.Name = "BrickCtrlAttachment"
+	e.a0.Parent = part
+
+	e.a1 = Instance.new("Attachment")
+	e.a1.Name = "BrickFrameAttachment"
+	e.a1.Parent = frame
+
+	e.pos = Instance.new("AlignPosition")
+	e.pos.Name = "BrickCtrlPos"
+	e.pos.Attachment0, e.pos.Attachment1 = e.a0, e.a1
+	e.pos.Mode = Enum.PositionAlignmentMode.TwoAttachment
+	e.pos.ApplyAtCenterOfMass = true
+	e.pos.RigidityEnabled = true
+	e.pos.MaxForce = math.huge
+	e.pos.MaxVelocity = math.huge
+	e.pos.Responsiveness = 200
+	e.pos.Parent = part
+
+	e.ori = Instance.new("AlignOrientation")
+	e.ori.Name = "BrickCtrlOri"
+	e.ori.Attachment0, e.ori.Attachment1 = e.a0, e.a1
+	e.ori.Mode = Enum.OrientationAlignmentMode.TwoAttachment
+	e.ori.RigidityEnabled = true
+	e.ori.MaxTorque = math.huge
+	e.ori.MaxAngularVelocity = math.huge
+	e.ori.Responsiveness = 200
+	e.ori.Parent = part
+
+	entries[#entries + 1] = e
+	held[part] = true
+end
+
+local function rebuild()
+	clearAll()
+	if not active then return end
+	local root = getSubjectRoot()
+	if root then
+		local rot = bodyRotCF(root)
+		frame.CFrame = CFrame.new((placeMode() and customTargetPos) or (root.Position + rot.UpVector * state.height)) * rot
+	end
+	local limit = math.min(#found, getMax())
+	for i = 1, limit do
+		local part = found[i].part
+		if part.Parent and not part.Anchored and not held[part] then addBrick(part) end
+	end
+	layout()
+	updateMarker()
+	updateStatus()
+end
+
+local function adjustCount()
+	if not active then return end
+	local maxLimit = getMax()
+	while #entries > maxLimit do removeEntryAt(#entries) end
+	for _, f in ipairs(found) do
+		if #entries >= maxLimit then break end
+		if f.part.Parent and not f.part.Anchored and not held[f.part] then addBrick(f.part) end
+	end
+	layout()
+	updateStatus()
+end
+
+local function prune()
+	local changed = false
+	local root = getRoot()
+	local now = os.clock()
+	for i = #entries, 1, -1 do
+		local e = entries[i]
+		local part = e.part
+		local drop, ban = false, false
+		if not part.Parent or part.Anchored or (part.AssemblyRootPart and part.AssemblyRootPart.Anchored) then
+			drop = true
+		else
+			local slotDist = (part.Position - e.a1.WorldPosition).Magnitude
+			local playerDist = root and (part.Position - root.Position).Magnitude or 0
+			local stuck = (now - e.grabTime > 2.5) and slotDist > 40 and part.AssemblyLinearVelocity.Magnitude < 1.5
+			local tooFar = playerDist > (currentRadius() + 80) and slotDist > 120
+			if stuck then drop, ban = true, true elseif tooFar then drop = true end
+		end
+		if drop then
+			if ban then blacklist[part] = now + 2.5 end
+			removeEntryAt(i)
+			changed = true
+		end
+	end
+	return changed
+end
+
+local function autoGrab()
+	if actionRunning then return end
+	boostSimulationRadius()
+	local changed = prune()
+	scan()
+	local maxLimit = getMax()
+	for _, f in ipairs(found) do
+		if #entries >= maxLimit then break end
+		if not held[f.part] then
+			addBrick(f.part)
+			changed = true
+		end
+	end
+	if changed then layout() end
+
+	local owned = 0
+	for _, e in ipairs(entries) do
+		if ownsPart(e.part) then owned += 1 end
+	end
+	ownedCount = owned
+	updateStatus()
+end
+
+---------------------------------------------------------------- actions
+local function broadcast(key, val)
+	if syncControls[key] then
+		for _, fn in ipairs(syncControls[key]) do fn(val) end
+	end
+end
+
+local function release()
+	actionRunning = false
+	active = false
+	state.stopped = false
+	state.domainActive = false
+	updateMarker()
+	clearAll()
+end
+
+local function grab()
+	actionRunning = false
+	active = true
+	state.stopped = false
+	table.clear(blacklist)
+	boostSimulationRadius()
+	scan()
+	rebuild()
+end
+
+local function toggleStop()
+	if not active then grab() return end
+	state.stopped = not state.stopped
+	updateStatus()
+end
+
+local function setHurricane(on)
+	state.hurricane = on
+	if on then
+		state.arrangement = "Hurricane"
+		broadcast("arrangement", "Hurricane")
+		state.domainActive = false
+		state.stopped = false
+		resetWorldModes()
+		grab() -- regrab using the hurricane radius
+	else
+		if state.arrangement == "Hurricane" then
+			state.arrangement = lastArrangement
+			broadcast("arrangement", lastArrangement)
+		end
+		if active then grab() end -- back to the normal grab radius + arrangement
+	end
+	updateMarker()
+	updateStatus()
+end
+
+local function toggleHurricane()
+	if state.hurricane then
+		setHurricane(false)
+	else
+		if state.arrangement ~= "Hurricane" then lastArrangement = state.arrangement end
+		setHurricane(true)
+	end
+end
+
+local function triggerDomainExpansion()
+	if state.hurricane then setHurricane(false) end
+	if state.currentPage == 3 then state.currentPage = 1 end
+	state.arrangement = "Shrine"
+	state.movement = "Follow"
+	state.domainActive = true
+	broadcast("arrangement", "Shrine")
+	broadcast("movement", "Follow")
+	if not active then grab() else autoGrab() layout() end
+	updateMarker()
+	updateStatus()
+end
+
+local function launch(velocityFn)
+	if #entries == 0 or actionRunning then return end
+	actionRunning = true
+	active = false
+	state.stopped = false
+	state.domainActive = false
+	local list = entries
+	entries, held = {}, {}
+	local center = frame.Position
+	for _, e in ipairs(list) do
+		e.pos.Enabled = false
+		e.ori.Enabled = false
+	end
+	updateMarker()
+	updateStatus()
+
+	task.spawn(function()
+		RunService.Heartbeat:Wait()
+		for _, e in ipairs(list) do
+			destroyEntry(e)
+			if e.part.Parent then velocityFn(e.part, center) end
+		end
+		task.wait(0.25)
+		actionRunning = false
+		updateStatus()
+	end)
+end
+
+local function flingDomainBricks()
+	if #entries == 0 or actionRunning then return end
+	local center = frame.Position
+	local blkSize = getDetectedBrickSize()
+	local step = math.max(blkSize + state.spacing, blkSize * 1.05)
+	local domeR = math.max(step * 2.4, state.radius)
+	for _, e in ipairs(entries) do
+		local part = e.part
+		if part.Parent and not part.Anchored then
+			local dir = Vector3.new(math.random(-100, 100) / 100, math.random(10, 100) / 100, math.random(-100, 100) / 100)
+			dir = (dir.Magnitude > 0.01) and dir.Unit or Vector3.yAxis
+			local inner = center + dir * (domeR * math.random(25, 82) / 100)
+			part.AssemblyLinearVelocity = (inner - part.Position) * 8
+			part.AssemblyAngularVelocity = Vector3.new(math.random(-35, 35), math.random(-35, 35), math.random(-35, 35))
+		end
+	end
+end
+
+local function cycleHandPose()
+	local nextIdx = 1
+	for i, p in ipairs(HAND_POSES) do
+		if p == state.handPose then nextIdx = (i % #HAND_POSES) + 1 break end
+	end
+	state.handPose = HAND_POSES[nextIdx]
+	broadcast("handPose", state.handPose)
+	if active and state.currentPage == 3 then layout() end
+	updateHandPad()
+	updateStatus()
+end
+
+local function makeHands()
+	if state.hurricane then setHurricane(false) end
+	state.currentPage = 3
+	state.domainActive = false
+	if not active then grab() else layout() updateMarker() updateStatus() end
+end
+
+local function explode()
+	launch(function(part, center)
+		local dir = part.Position - center
+		dir = (dir.Magnitude > 0.1) and dir.Unit or Vector3.yAxis
+		part.AssemblyLinearVelocity = dir * 160 + Vector3.new(0, 65, 0)
+		part.AssemblyAngularVelocity = Vector3.new(math.random(-35, 35), math.random(-35, 35), math.random(-35, 35))
+	end)
+end
+
+local function shootUp()
+	launch(function(part)
+		part.AssemblyLinearVelocity = Vector3.new(math.random(-8, 8), 320, math.random(-8, 8))
+		part.AssemblyAngularVelocity = Vector3.new(math.random(-40, 40), math.random(-40, 40), math.random(-40, 40))
+	end)
+end
+
+local function resetToOriginal()
+	if actionRunning then return end
+	actionRunning = true
+	active = false
+	state.stopped = false
+	state.domainActive = false
+	updateMarker()
+	clearAll()
+	task.spawn(function()
+		RunService.Heartbeat:Wait()
+		for part, cf in pairs(originalCFrames) do
+			if part.Parent and not part.Anchored then
+				part.AssemblyLinearVelocity = Vector3.zero
+				part.AssemblyAngularVelocity = Vector3.zero
+				part.CFrame = cf
+			end
+		end
+		actionRunning = false
+		updateStatus()
+	end)
+end
+
+task.spawn(function()
+	while running do
+		task.wait(SCAN_INTERVAL)
+		if active and not actionRunning and getRoot() then autoGrab() end
+	end
+end)
+
+---------------------------------------------------------------- movement
+local movements = {
+	["Drag / Place"] = function(base, root)
+		local t = customTargetPos or base
+		targetMarker.Position = t
+		return CFrame.new(t) * bodyRotCF(root) * CFrame.Angles(0, angle, 0)
+	end,
+	["Spin"] = function(base, root)
+		return CFrame.new(base) * bodyRotCF(root) * CFrame.Angles(0, angle, 0)
+	end,
+	["Orbit"] = function(base, root)
+		-- the orbit circle lies in the character's own plane, and the shape faces the center
+		local rot = bodyRotCF(root)
+		local p = base + rot:VectorToWorldSpace(Vector3.new(math.cos(angle) * state.orbitDist, 0, math.sin(angle) * state.orbitDist))
+		return CFrame.lookAt(p, base, rot.UpVector)
+	end,
+	["Orbit + Spin"] = function(base, root)
+		local rot = bodyRotCF(root)
+		local p = base + rot:VectorToWorldSpace(Vector3.new(math.cos(angle) * state.orbitDist, 0, math.sin(angle) * state.orbitDist))
+		return CFrame.new(p) * rot * CFrame.Angles(0, angle * 3, 0)
+	end,
+	["Tumble (3D)"] = function(base, root)
+		return CFrame.new(base) * bodyRotCF(root) * CFrame.Angles(angle * 0.7, angle, angle * 0.4)
+	end,
+	["Figure 8"] = function(base, root)
+		local rot = bodyRotCF(root)
+		local x = math.sin(angle) * state.orbitDist
+		local z = math.sin(angle * 2) * (state.orbitDist * 0.5)
+		return CFrame.new(base + rot:VectorToWorldSpace(Vector3.new(x, 0, z))) * rot * CFrame.Angles(0, angle, 0)
+	end,
+	["Spin + Bob"] = function(base, root)
+		local rot = bodyRotCF(root)
+		return CFrame.new(base + rot:VectorToWorldSpace(Vector3.new(0, math.sin(angle * 2) * 3, 0))) * rot * CFrame.Angles(0, angle, 0)
+	end,
+	["Bob"] = function(base, root)
+		local rot = bodyRotCF(root)
+		return CFrame.new(base + rot:VectorToWorldSpace(Vector3.new(0, math.sin(angle * 2) * 3, 0))) * rot
+	end,
+	["Follow"] = function(base, root)
+		return CFrame.new(base) * bodyRotCF(root)
+	end,
+}
+local movementNames = {
+	"Drag / Place", "Spin", "Orbit", "Orbit + Spin",
+	"Tumble (3D)", "Figure 8", "Spin + Bob", "Follow",
+}
+
+---------------------------------------------------------------- Hurricane (needs no arrangement)
+-- Every held brick whirls around you inside the hurricane radius and gets randomly
+-- flung outward and snapped back, so the whole thing looks chaotic but never leaves the radius.
+local function updateHurricane(root)
+	local rot = bodyRotCF(root) -- the storm's axis follows the character's orientation
+	local center = root.Position + rot.UpVector * state.height
+	local R = state.hurricaneRadius
+	local chaos = state.chaos
+	local t = os.clock()
+	local base = math.max(1.5, math.abs(state.speed) * 2)
+	local spinDir = (state.speed < 0) and -1 or 1
+
+	for _, e in ipairs(entries) do
+		local hp = e.hp
+		if t >= hp.nextFling then
+			hp.flingDir = randomUnit()
+			hp.flingStart = t
+			hp.flingUntil = t + 0.3 + math.random() * 0.4
+			hp.flingLen = 0.5 + math.random() * 0.5
+			hp.nextFling = t + (0.3 + math.random() * 2.2) * (11 - chaos) / 5
+		end
+
+		local a = spinDir * (hp.phase + t * base * (1.7 - hp.rad) * hp.speedMul)
+		local rad = hp.rad * R * (0.8 + 0.2 * math.sin(t * hp.wob + hp.phase * 3))
+		local y = hp.h * R * 0.8 + math.sin(t * hp.vs + hp.phase) * R * 0.15 * (chaos / 5)
+		local pos = Vector3.new(math.cos(a) * rad, y, math.sin(a) * rad)
+
+		if t < hp.flingUntil then
+			local k = (t - hp.flingStart) / math.max(0.01, hp.flingUntil - hp.flingStart)
+			pos += hp.flingDir * R * hp.flingLen * math.sin(k * math.pi)
+		end
+		if pos.Magnitude > R then pos = pos.Unit * R end
+
+		e.a1.WorldCFrame = CFrame.new(center + rot:VectorToWorldSpace(pos)) * rot * CFrame.Angles(t * hp.spin, t * hp.spin * 0.7, 0)
+	end
+end
+
+---------------------------------------------------------------- Parasitic Worm / Wild Tornado (visual chasers)
+local function findWormTarget(myRoot)
+	if state.currentPage == 2 and state.targetPlayer and state.targetPlayer.Character then
+		local tRoot = state.targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if tRoot then return tRoot, state.targetPlayer.DisplayName end
+	end
+	local bestRoot, bestName, bestDist = nil, "", math.huge
+	local refPos = wormHeadPos or myRoot.Position
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player and p.Character then
+			local r = p.Character:FindFirstChild("HumanoidRootPart")
+			if r then
+				local d = (r.Position - refPos).Magnitude
+				if d < bestDist then bestDist, bestRoot, bestName = d, r, p.DisplayName end
+			end
+		end
+	end
+	if bestRoot then return bestRoot, bestName end
+	return myRoot, player.DisplayName
+end
+
+-- The worm drops in from high up, slithers to its target, coils around them for a few seconds
+-- (bricks stay non-colliding), then rears back up and dives again.
+local function updateParasiticWorm(dt, myRoot)
+	local n = #entries
+	if n == 0 then return end
+	local targetRoot, targetName = findWormTarget(myRoot)
+	if not targetRoot then return end
+	wormTargetName = targetName
+
+	if not wormHeadPos then
+		wormHeadPos = myRoot.Position + Vector3.new(0, 500, 0)
+		wormCoil = false
+	end
+
+	if wormCoil then
+		wormCoilTimer -= dt
+		if wormCoilTimer <= 0 or not targetRoot.Parent then
+			wormCoil = false
+			wormHeadPos = targetRoot.Position + Vector3.new(0, 80, 0)
+			table.clear(wormNodes)
+			updateStatus()
+			return
+		end
+		local R = math.max(8, state.radius * 0.6)
+		local rot = targetRoot.CFrame.Rotation -- coil axis follows the target's orientation
+		for i, e in ipairs(entries) do
+			local t = i / n
+			local a = angle * 3 + t * math.pi * 6
+			local off = Vector3.new(math.cos(a) * R, (t - 0.5) * 10, math.sin(a) * R)
+			e.a1.WorldCFrame = CFrame.new(targetRoot.Position + rot:VectorToWorldSpace(off)) * rot
+		end
+		return
+	end
+
+	local chaseSpeed = math.max(36, math.abs(state.speed) * 28)
+	local segSpacing = math.max(2.6, (state.brickSize + state.spacing) * 0.72)
+	local toTarget = targetRoot.Position - wormHeadPos
+	local dist = toTarget.Magnitude
+
+	if dist <= 9 then
+		wormCoil, wormCoilTimer = true, 3
+		updateStatus()
+		return
+	elseif dist > 0.1 then
+		local dir = toTarget.Unit
+		local side = dir:Cross(Vector3.yAxis)
+		side = (side.Magnitude < 0.01) and Vector3.xAxis or side.Unit
+		local slither = side * math.sin(angle * 6) * 5 + Vector3.new(0, math.cos(angle * 4) * 1.5, 0)
+		wormHeadPos += (dir * chaseSpeed + slither) * dt
+	end
+
+	wormNodes[1] = wormHeadPos
+	for i = 2, n do
+		local prev = wormNodes[i - 1]
+		local cur = wormNodes[i] or (prev - Vector3.new(0, 0, segSpacing))
+		local diff = cur - prev
+		wormNodes[i] = (diff.Magnitude > 0.01) and (prev + diff.Unit * segSpacing) or (prev + Vector3.new(0, 0, segSpacing))
+	end
+	for i, e in ipairs(entries) do
+		local pos = wormNodes[i]
+		local look = (i == 1) and targetRoot.Position or wormNodes[i - 1]
+		if (look - pos).Magnitude > 0.05 then
+			e.a1.WorldCFrame = CFrame.lookAt(pos, look)
+		else
+			e.a1.WorldCFrame = CFrame.new(pos)
+		end
+	end
+end
+
+local function pickNextTornadoTarget(myRoot)
+	if state.currentPage == 2 and state.targetPlayer and state.targetPlayer.Character then
+		local tRoot = state.targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if tRoot then return state.targetPlayer, tRoot, state.targetPlayer.DisplayName end
+	end
+	local candidates = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player and p.Character then
+			local r = p.Character:FindFirstChild("HumanoidRootPart")
+			if r then candidates[#candidates + 1] = {plr = p, root = r, name = p.DisplayName} end
+		end
+	end
+	for _, c in ipairs(candidates) do
+		if not tornadoDone[c.plr] then return c.plr, c.root, c.name end
+	end
+	table.clear(tornadoDone)
+	local best, bestDist = nil, math.huge
+	local ref = tornadoPos or myRoot.Position
+	for _, c in ipairs(candidates) do
+		local d = (c.root.Position - ref).Magnitude
+		if d < bestDist then bestDist, best = d, c end
+	end
+	if best then return best.plr, best.root, best.name end
+	return player, myRoot, player.DisplayName
+end
+
+-- Wild Tornado: starts 200 studs away, chases a target, wraps around them for 3 seconds
+-- (non-colliding), then moves on to the next player.
+local function updateWildTornado(dt, myRoot)
+	local n = #entries
+	if n == 0 then return end
+	local targetPlr, targetRoot, targetName = pickNextTornadoTarget(myRoot)
+	if not targetRoot then return end
+	tornadoTargetName = targetName
+
+	if not tornadoPos then
+		local look = myRoot.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		flat = (flat.Magnitude < 0.01) and -Vector3.zAxis or flat.Unit
+		tornadoPos = myRoot.Position + flat * 200
+		tornadoWrap, tornadoTimer, tornadoCurrent = false, 0, targetPlr
+	end
+
+	local spinA = os.clock() * 11
+	local rot = targetRoot.CFrame.Rotation -- funnel axis follows the target's orientation
+
+	if tornadoWrap then
+		tornadoTimer -= dt
+		tornadoPos = targetRoot.Position
+		if tornadoTimer <= 0 then
+			if targetPlr then tornadoDone[targetPlr] = true end
+			tornadoWrap, tornadoTimer, tornadoCurrent = false, 0, nil
+			updateStatus()
+			return
+		end
+		local R, H = math.max(9, state.radius * 0.7), 14
+		for i, e in ipairs(entries) do
+			local t = i / n
+			local a = spinA * 1.8 + t * math.pi * 12
+			local off = Vector3.new(math.cos(a) * R, (t - 0.3) * H, math.sin(a) * R)
+			e.a1.WorldCFrame = CFrame.new(tornadoPos + rot:VectorToWorldSpace(off)) * rot * CFrame.Angles(0, -a, 0)
+		end
+		return
+	end
+
+	local toTarget = targetRoot.Position - tornadoPos
+	local dist = toTarget.Magnitude
+	if dist <= 8 then
+		tornadoWrap, tornadoTimer = true, 3
+		updateStatus()
+		return
+	elseif dist > 0.1 then
+		local dir = toTarget.Unit
+		local side = Vector3.new(-dir.Z, 0, dir.X)
+		tornadoPos += (dir * 36 + side * math.sin(os.clock() * 6) * 6) * dt
+	end
+
+	local topR = math.max(11, state.radius * 0.95)
+	for i, e in ipairs(entries) do
+		local t = i / n
+		local a = spinA + t * math.pi * 10
+		local cr = 4 + (t ^ 1.15) * (topR - 4)
+		local off = Vector3.new(math.cos(a) * cr, (t - 0.25) * 18, math.sin(a) * cr)
+		e.a1.WorldCFrame = CFrame.new(tornadoPos + rot:VectorToWorldSpace(off)) * rot * CFrame.Angles(0, -a, 0)
+	end
+end
+
+---------------------------------------------------------------- Marching Block (live body-part mirror, no memorization)
+local function detectMarchAction(char, hum, dt)
+	local moveDir = hum and hum.MoveDirection or Vector3.zero
+	local moveMag = Vector3.new(moveDir.X, 0, moveDir.Z).Magnitude
+	local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+	local vy = rootPart and rootPart.AssemblyLinearVelocity.Y or 0
+	local hSpeed = rootPart and Vector3.new(rootPart.AssemblyLinearVelocity.X, 0, rootPart.AssemblyLinearVelocity.Z).Magnitude or 0
+	local stateEnum = hum and hum:GetState()
+
+	marchPhase += dt * 4
+	if stateEnum == Enum.HumanoidStateType.Freefall or vy < -8 then
+		marchAction = "Fall"
+	elseif stateEnum == Enum.HumanoidStateType.Jumping or vy > 8 then
+		marchAction = "Jump"
+	elseif moveMag > 0.05 or hSpeed > 0.5 then
+		marchAction = (hSpeed > 20 or (hum and hum.WalkSpeed > 20)) and "Run" or "Walk"
+	else
+		marchAction = "Mirror"
+	end
+	return marchAction
+end
+
+-- Checks if held bricks are 1 stud (1x1x1) for Marching Block
+local function isOneStudBrick(part)
+	if not part or not part.Parent then return false end
+	local s = part.Size
+	return math.abs(s.X - 1) <= 0.15 and math.abs(s.Y - 1) <= 0.15 and math.abs(s.Z - 1) <= 0.15
+end
+
+-- Builds 1 complete 1-stud body figure directly from live character limb CFrames
+-- Moves torso blocks up by 0.050 studs with 0.72-stud side pull, 2-brick head (0.05 studs down), and untouched limbs
+local function buildLiveClone16(char, rootCF, worldAnchor, scale, isR15)
+	local targets = {}
+	local sideClose = 0.72
+	local headDown = 0.05 * math.max(0.75, scale)
+	local torsoUp = 0.05 * math.max(0.75, scale)
+	local topTorsoUp = 0.12 * math.max(0.75, scale)
+	local unit = math.max(1.0, (1.0 + math.max(-0.2, state.spacing * 0.25)) * scale)
+	local halfSeg = unit * 0.5
+	local wStep = math.max(0.45, unit * 0.45)
+	local headStep = math.max(0.45, unit * 0.48)
+
+	local function normalCF(relCF)
+		return CFrame.new(relCF.Position * scale) * relCF.Rotation
+	end
+
+	local function sideTightCF(relCF)
+		local p = relCF.Position * scale
+		local sx = math.abs(p.X)
+		if sx > sideClose then
+			p = Vector3.new(p.X - math.sign(p.X) * sideClose, p.Y, p.Z)
+		else
+			p = Vector3.new(0, p.Y, p.Z)
+		end
+		return CFrame.new(p) * relCF.Rotation
+	end
+
+	local function addLimb(partA, partB)
+		local pA = char:FindFirstChild(partA)
+		local pB = partB and char:FindFirstChild(partB) or nil
+		if pA and pA:IsA("BasePart") and pB and pB:IsA("BasePart") then
+			local relA = rootCF:ToObjectSpace(pA.CFrame)
+			local relB = rootCF:ToObjectSpace(pB.CFrame)
+			targets[#targets + 1] = {cf = worldAnchor * normalCF(relA)}
+			targets[#targets + 1] = {cf = worldAnchor * normalCF(relB)}
+		elseif pA and pA:IsA("BasePart") then
+			local rel = rootCF:ToObjectSpace(pA.CFrame)
+			local cf = worldAnchor * normalCF(rel)
+			targets[#targets + 1] = {cf = cf * CFrame.new(0, halfSeg, 0)}
+			targets[#targets + 1] = {cf = cf * CFrame.new(0, -halfSeg, 0)}
+		end
+	end
+
+	local function addTorsoBlock(partName, partNameTop)
+		local pBot = char:FindFirstChild(partName)
+		local pTop = partNameTop and char:FindFirstChild(partNameTop) or nil
+		if pBot and pBot:IsA("BasePart") and pTop and pTop:IsA("BasePart") then
+			local relBot = rootCF:ToObjectSpace(pBot.CFrame)
+			local relTop = rootCF:ToObjectSpace(pTop.CFrame)
+			local cfBot = (worldAnchor * sideTightCF(relBot)) * CFrame.new(0, torsoUp, 0)
+			local cfTop = (worldAnchor * sideTightCF(relTop)) * CFrame.new(0, topTorsoUp + torsoUp, 0)
+			local midPos = cfBot.Position:Lerp(cfTop.Position, 0.5)
+			cfBot = CFrame.new(cfBot.Position:Lerp(midPos, 0.25)) * cfBot.Rotation
+			cfTop = CFrame.new(cfTop.Position:Lerp(midPos, 0.25)) * cfTop.Rotation
+			for _, xSign in ipairs({-1, 1}) do
+				targets[#targets + 1] = {cf = cfBot * CFrame.new(xSign * wStep, 0, 0)}
+				targets[#targets + 1] = {cf = cfTop * CFrame.new(xSign * wStep, 0, 0)}
+			end
+		elseif pBot and pBot:IsA("BasePart") then
+			local rel = rootCF:ToObjectSpace(pBot.CFrame)
+			local cf = (worldAnchor * sideTightCF(rel)) * CFrame.new(0, topTorsoUp * 0.5 + torsoUp, 0)
+			for _, xSign in ipairs({-1, 1}) do
+				targets[#targets + 1] = {cf = cf * CFrame.new(xSign * wStep, -halfSeg * 0.8, 0)}
+				targets[#targets + 1] = {cf = cf * CFrame.new(xSign * wStep, halfSeg * 0.8, 0)}
+			end
+		end
+	end
+
+	local function addHead2()
+		local head = char:FindFirstChild("Head")
+		if head and head:IsA("BasePart") then
+			local relH = rootCF:ToObjectSpace(head.CFrame)
+			local cfH = (worldAnchor * sideTightCF(relH)) * CFrame.new(0, -headDown, 0)
+			targets[#targets + 1] = {cf = cfH * CFrame.new(-headStep, 0, 0)}
+			targets[#targets + 1] = {cf = cfH * CFrame.new(headStep, 0, 0)}
+		end
+	end
+
+	if isR15 then
+		addLimb("LeftUpperLeg", "LeftLowerLeg")
+		addLimb("RightUpperLeg", "RightLowerLeg")
+		addLimb("LeftUpperArm", "LeftLowerArm")
+		addLimb("RightUpperArm", "RightLowerArm")
+		addTorsoBlock("LowerTorso", "UpperTorso")
+		addHead2()
+	else
+		addLimb("Left Leg", nil)
+		addLimb("Right Leg", nil)
+		addLimb("Left Arm", nil)
+		addLimb("Right Arm", nil)
+		addTorsoBlock("Torso", nil)
+		addHead2()
+	end
+
+	return targets
+end
+
+local function getMarchSlotOffset(cloneIdx, scale)
+	local sideDist = 4.5 * scale
+	local yOff = (scale - 1) * 2.0
+	local rowDepth = 4.5 * scale
+
+	if cloneIdx == 1 then
+		return Vector3.new(sideDist, yOff, 0)
+	elseif cloneIdx == 2 then
+		return Vector3.new(-sideDist, yOff, 0)
+	else
+		local backIdx = cloneIdx - 3
+		local col = (backIdx % 3) - 1
+		local row = math.floor(backIdx / 3) + 1
+		return Vector3.new(col * sideDist, yOff, row * rowDepth)
+	end
+end
+
+local marchFrameCounter = 0
+
+local function updateMarchingBlock(dt, myRoot)
+	local n = #entries
+	if n == 0 then
+		marchNotOneStud = false
+		return
+	end
+
+	marchFrameCounter += 1
+	if marchFrameCounter % 10 == 1 then
+		local allOneStud = true
+		for _, e in ipairs(entries) do
+			if e.part and e.part.Parent and not isOneStudBrick(e.part) then
+				allOneStud = false
+				break
+			end
+		end
+		if marchNotOneStud ~= (not allOneStud) then
+			marchNotOneStud = not allOneStud
+			updateStatus()
+		end
+	end
+	if marchNotOneStud then return end
+
+	local char = myRoot.Parent
+	if not char then return end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	detectMarchAction(char, hum, dt)
+
+	local scale = math.clamp(state.radius / 14, 0.75, 2.6)
+	local rootCF = myRoot.CFrame
+	local baseRot = bodyRotCF(myRoot)
+	local isR15 = char:FindFirstChild("UpperTorso") ~= nil
+
+	local perClone = 16
+	local totalBodies = math.ceil(n / perClone)
+	local entryIdx = 1
+
+	for cloneIdx = 1, totalBodies do
+		local localOff = getMarchSlotOffset(cloneIdx, scale)
+		local worldAnchor = CFrame.new(myRoot.Position + baseRot:VectorToWorldSpace(localOff)) * baseRot
+		local targets = buildLiveClone16(char, rootCF, worldAnchor, scale, isR15)
+		local limit = math.min(perClone, #targets)
+		for t = 1, limit do
+			if entryIdx > n then break end
+			entries[entryIdx].a1.WorldCFrame = targets[t].cf
+			entryIdx += 1
+		end
+	end
+end
+
+---------------------------------------------------------------- Anti-Glitch Recovery
+local function checkAntiGlitch(myRoot)
+	if not myRoot or not myRoot.Parent then return end
+	local char = myRoot.Parent
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local pos = myRoot.Position
+	local vel = myRoot.AssemblyLinearVelocity
+
+	if lastSafeCFrame then
+		local lastPos = lastSafeCFrame.Position
+		local dy = pos.Y - lastPos.Y
+		local dist = (pos - lastPos).Magnitude
+		local speed = vel.Magnitude
+
+		if dy > GLITCH_HEIGHT_DELTA or dist > GLITCH_DIST_DELTA or speed > GLITCH_VEL_LIMIT or pos.Y > 2500 then
+			myRoot.AssemblyLinearVelocity = Vector3.zero
+			myRoot.AssemblyAngularVelocity = Vector3.zero
+			myRoot.CFrame = lastSafeCFrame
+			if hum and hum:GetState() == Enum.HumanoidStateType.Physics then
+				hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+			end
+			return
+		end
+	end
+
+	local onGround = hum and (hum.FloorMaterial ~= Enum.Material.Air or hum:GetState() == Enum.HumanoidStateType.Swimming or hum:GetState() == Enum.HumanoidStateType.Climbing)
+	if vel.Magnitude < 140 and pos.Y < 2400 and (onGround or not lastSafeCFrame or math.abs(vel.Y) < 65) then
+		lastSafeCFrame = myRoot.CFrame
+	end
+end
+
+---------------------------------------------------------------- main loop
+local sinceBoost = 0
+connect(RunService.Heartbeat, function(dt)
+	sinceBoost += dt
+	if sinceBoost > 0.5 then
+		sinceBoost = 0
+		boostSimulationRadius()
+	end
+
+	local myOwnRoot = getRoot()
+	if myOwnRoot then
+		checkAntiGlitch(myOwnRoot)
+	end
+
+	if not active or actionRunning then return end
+	local root = getSubjectRoot()
+	if not root then return end
+
+	if not state.stopped then
+		angle += state.speed * dt
+		local dynamic = state.pulse and state.radius * (1 + math.sin(angle * 2.5) * 0.35) or nil
+		local rot = bodyRotCF(root)
+
+		if state.hurricane then
+			frame.CFrame = CFrame.new(root.Position) * rot
+			updateHurricane(root)
+		elseif state.currentPage == 3 then
+			local waving = state.handPose == "Wave"
+			if waving then waveTime += dt * math.max(1, math.abs(state.speed)) end
+			frame.CFrame = CFrame.new(root.Position + rot.UpVector * state.height) * rot
+			if waving or dynamic then layout(dynamic) end
+		elseif state.arrangement == "Parasitic Worm" then
+			frame.CFrame = CFrame.new(root.Position) * rot
+			updateParasiticWorm(dt, root)
+		elseif state.arrangement == "Wild Tornado" then
+			frame.CFrame = CFrame.new(root.Position) * rot
+			updateWildTornado(dt, root)
+		elseif state.arrangement == "Marching Block" then
+			frame.CFrame = CFrame.new(root.Position) * rot
+			updateMarchingBlock(dt, root)
+
+		else
+			local base = root.Position + rot.UpVector * state.height
+			frame.CFrame = movements[state.movement](base, root)
+			local faceChanged = false
+			if state.arrangement == "Face" then
+				faceTimer += dt
+				if faceTimer >= FACE_SWITCH_TIME then
+					faceTimer = 0
+					faceIdx = (faceIdx % #FACE_EXPRESSIONS) + 1
+					state.faceExpression = FACE_EXPRESSIONS[faceIdx]
+					faceChanged = true
+					updateStatus()
+				end
+			end
+			layout(dynamic)
+		end
+	end
+
+	-- strong pull: velocity drive + CFrame snap on top of the rigid constraints
+	local pull = state.pull
+	local velMult = 20 + pull * 12
+	local maxVel = 800 + pull * 200
+	local lerpK = 0.5 + pull * 0.045
+	local isDomain = (state.arrangement == "Shrine" or state.domainActive) and not state.hurricane
+	local blkSize = getDetectedBrickSize()
+	local step = math.max(blkSize + state.spacing, blkSize * 1.05)
+	local domeR = math.max(step * 2.4, state.radius)
+
+	for _, e in ipairs(entries) do
+		local part = e.part
+		if part.Parent and not part.Anchored then
+			if isDomain then
+				local rel = part.Position - frame.Position
+				if rel.Magnitude > domeR then
+					part.AssemblyLinearVelocity = ((frame.Position + rel.Unit * domeR) - part.Position) * 12
+				end
+			end
+
+			local targetCF = e.a1.WorldCFrame
+			local offset = targetCF.Position - part.Position
+			local dist = offset.Magnitude
+			if dist > 0.5 then
+				part.AssemblyLinearVelocity = offset.Unit * math.min(maxVel, dist * velMult)
+				if dist < 300 then
+					part.CFrame = part.CFrame:Lerp(targetCF, lerpK)
+				else
+					part.CFrame = targetCF -- very far: snap straight into place
+				end
+			else
+				part.CFrame = targetCF
+				part.AssemblyLinearVelocity = Vector3.zero
+				part.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+	end
+end)
+
+---------------------------------------------------------------- GUI helpers
+local THEME = {
+	bg = Color3.fromRGB(18, 18, 24),
+	header = Color3.fromRGB(26, 26, 36),
+	card = Color3.fromRGB(32, 32, 44),
+	accent = Color3.fromRGB(88, 101, 242),
+	accentBright = Color3.fromRGB(115, 130, 255),
+	text = Color3.fromRGB(245, 245, 250),
+	subtext = Color3.fromRGB(160, 165, 185),
+	green = Color3.fromRGB(50, 205, 110),
+	red = Color3.fromRGB(240, 75, 85),
+	orange = Color3.fromRGB(245, 150, 45),
+	yellow = Color3.fromRGB(245, 205, 55),
+	purple = Color3.fromRGB(170, 85, 245),
+	blue = Color3.fromRGB(65, 155, 245),
+	cyan = Color3.fromRGB(70, 210, 255),
+	pink = Color3.fromRGB(235, 95, 175),
+}
+
+local THEME = {
+	bg = Color3.fromRGB(18, 18, 24),
+	header = Color3.fromRGB(26, 26, 36),
+	card = Color3.fromRGB(32, 32, 44),
+	accent = Color3.fromRGB(88, 101, 242),
+	accentBright = Color3.fromRGB(115, 130, 255),
+	text = Color3.fromRGB(245, 245, 250),
+	subtext = Color3.fromRGB(160, 165, 185),
+	green = Color3.fromRGB(50, 205, 110),
+	red = Color3.fromRGB(240, 75, 85),
+	orange = Color3.fromRGB(245, 150, 45),
+	yellow = Color3.fromRGB(245, 205, 55),
+	purple = Color3.fromRGB(170, 85, 245),
+	blue = Color3.fromRGB(65, 155, 245),
+	cyan = Color3.fromRGB(70, 210, 255),
+	pink = Color3.fromRGB(235, 95, 175),
+}
+
+local function make(class, props, parent)
+	local inst = Instance.new(class)
+	if inst:IsA("GuiObject") then inst.BorderSizePixel = 0 end
+	if inst:IsA("TextLabel") then inst.BackgroundTransparency = 1 end
+	for k, v in pairs(props) do inst[k] = v end
+	inst.Parent = parent
+	return inst
+end
+
+local function corner(inst, r)
+	return make("UICorner", {CornerRadius = UDim.new(0, r)}, inst)
+end
+
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function isMove(input)
+	return input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function getGuiParent()
+	local ok, hui = pcall(function() return gethui and gethui() end)
+	if ok and typeof(hui) == "Instance" then return hui end
+	local okCore = pcall(function()
+		local probe = Instance.new("Folder")
+		probe.Parent = CoreGui
+		probe:Destroy()
+	end)
+	if okCore then return CoreGui end
+	return player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 15)
+end
+
+local guiParent = getGuiParent()
+for _, container in ipairs({player:FindFirstChildOfClass("PlayerGui"), guiParent}) do
+	if typeof(container) == "Instance" then
+		pcall(function()
+			local old = container:FindFirstChild("BrickControls")
+			if old then old:Destroy() end
+			local oldHist = container:FindFirstChild("BrickRecentHistory")
+			if oldHist then oldHist:Destroy() end
+		end)
+	end
+end
+
+local PANEL_W, PANEL_H = 325, 470
+local gui = make("ScreenGui", {
+	Name = "BrickControls",
+	ResetOnSpawn = false,
+	DisplayOrder = 999,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, guiParent)
+
+local panel = make("Frame", {
+	Size = UDim2.fromOffset(PANEL_W, PANEL_H),
+	Position = UDim2.fromOffset(16, 65),
+	BackgroundColor3 = THEME.bg,
+	BackgroundTransparency = 0.06,
+	ClipsDescendants = true,
+}, gui)
+corner(panel, 12)
+local panelStroke = make("UIStroke", {Color = Color3.new(1, 1, 1), Thickness = 1.5, Transparency = 0.15}, panel)
+local panelStrokeGrad = make("UIGradient", {
+	Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, THEME.accentBright),
+		ColorSequenceKeypoint.new(0.5, THEME.cyan),
+		ColorSequenceKeypoint.new(1, THEME.pink),
+	}),
+}, panelStroke)
+
+local gridLayer = make("Frame", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, ClipsDescendants = true, Active = false}, panel)
+local GRID = 26
+for x = 0, PANEL_W, GRID do
+	make("Frame", {Position = UDim2.fromOffset(x, 0), Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = THEME.accentBright, BackgroundTransparency = 0.9}, gridLayer)
+end
+for y = 0, PANEL_H, GRID do
+	make("Frame", {Position = UDim2.fromOffset(0, y), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = THEME.accentBright, BackgroundTransparency = 0.9}, gridLayer)
+end
+local scanLine = make("Frame", {Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = THEME.cyan, BackgroundTransparency = 0.82}, gridLayer)
+make("UIGradient", {
+	Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1),
+		NumberSequenceKeypoint.new(0.5, 0),
+		NumberSequenceKeypoint.new(1, 1),
+	}),
+}, scanLine)
+
+local particles = {}
+local function coat(container, count, colors)
+	local layer = make("Frame", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, ClipsDescendants = true, Active = false}, container)
+	for i = 1, count do
+		local sz = math.random(3, 7)
+		local p = make("Frame", {
+			Size = UDim2.fromOffset(sz, sz),
+			BackgroundColor3 = colors[(i % #colors) + 1],
+			Active = false,
+		}, layer)
+		corner(p, sz)
+		particles[#particles + 1] = {
+			frame = p, layer = layer,
+			x = math.random(), y = math.random(),
+			vx = (math.random() - 0.5) * 0.08,
+			vy = -(0.03 + math.random() * 0.09),
+			phase = math.random() * math.pi * 2,
+		}
+	end
+end
+coat(panel, 24, {THEME.cyan, THEME.accentBright, THEME.pink, THEME.purple})
+
+local vignette = make("Frame", {Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.fromRGB(4, 4, 8), Active = false}, panel)
+corner(vignette, 12)
+make("UIGradient", {
+	Rotation = 90,
+	Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1),
+		NumberSequenceKeypoint.new(0.5, 0.94),
+		NumberSequenceKeypoint.new(1, 0.4),
+	}),
+}, vignette)
+
+local topBar = make("Frame", {Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = THEME.header}, panel)
+corner(topBar, 12)
+
+local accentLine = make("Frame", {Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = Color3.new(1, 1, 1)}, topBar)
+local accentGrad = make("UIGradient", {
+	Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, THEME.accent),
+		ColorSequenceKeypoint.new(0.5, THEME.cyan),
+		ColorSequenceKeypoint.new(1, THEME.pink),
+	}),
+}, accentLine)
+
+connect(RunService.RenderStepped, function(dt)
+	local now = os.clock()
+	panelStrokeGrad.Rotation = (now * 45) % 360
+	scanLine.Position = UDim2.new(0, 0, (now * 0.12) % 1, 0)
+	accentGrad.Offset = Vector2.new(math.sin(now * 1.2) * 0.4, 0)
+	for _, pt in ipairs(particles) do
+		if pt.layer.Parent and pt.layer.Parent.Visible then
+			pt.x = (pt.x + pt.vx * dt) % 1
+			pt.y = (pt.y + pt.vy * dt) % 1
+			local wobble = math.sin(now * 3 + pt.phase) * 0.015
+			pt.frame.Position = UDim2.new(math.clamp(pt.x + wobble, 0, 0.98), 0, pt.y, 0)
+			pt.frame.BackgroundTransparency = 0.45 + math.sin(now * 4 + pt.phase) * 0.25
+		end
+	end
+end)
+
+local dragZone = make("Frame", {
+	Position = UDim2.fromOffset(126, 0),
+	Size = UDim2.new(1, -208, 1, 0),
+	BackgroundTransparency = 1,
+	Active = true,
+}, topBar)
+
+local titleLbl = make("TextLabel", {
+	Position = UDim2.fromOffset(0, 5), Size = UDim2.new(1, 0, 0, 18),
+	Text = "PAGE 1 • SELF", TextColor3 = THEME.text,
+	Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
+}, dragZone)
+
+local statusLbl = make("TextLabel", {
+	Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 16),
+	Text = "STOPPED • Press Green (E)", TextColor3 = THEME.yellow,
+	Font = Enum.Font.GothamMedium, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left,
+}, dragZone)
+
+local dots = make("Frame", {Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(116, 44), BackgroundTransparency = 1}, topBar)
+make("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 5)}, dots)
+
+local function topCircle(color, label, onClick)
+	local dot = make("TextButton", {Size = UDim2.fromOffset(13, 13), BackgroundColor3 = color, Text = ""}, dots)
+	corner(dot, 13)
+	make("UIStroke", {Color = Color3.new(1, 1, 1), Transparency = 0.55}, dot)
+	connect(dot.MouseEnter, function()
+		TweenService:Create(dot, TweenInfo.new(0.12), {Size = UDim2.fromOffset(16, 16)}):Play()
+		statusLbl.Text, statusLbl.TextColor3 = label, color
+	end)
+	connect(dot.MouseLeave, function()
+		TweenService:Create(dot, TweenInfo.new(0.12), {Size = UDim2.fromOffset(13, 13)}):Play()
+		updateStatus()
+	end)
+	connect(dot.Activated, onClick)
+end
+
+topCircle(THEME.red, "Release Bricks (R)", release)
+topCircle(THEME.orange, "Fling / Explode (F)", explode)
+topCircle(THEME.yellow, "Freeze / Unfreeze", toggleStop)
+topCircle(THEME.blue, "Reset to Start (T)", resetToOriginal)
+topCircle(THEME.purple, "Shoot Up Fast (V)", shootUp)
+topCircle(THEME.green, "Start / Grab Bricks (E)", grab)
+
+local pageBtn = make("TextButton", {
+	Size = UDim2.fromOffset(36, 26), Position = UDim2.new(1, -74, 0, 9),
+	BackgroundColor3 = THEME.accent, Text = "P2", TextColor3 = THEME.text,
+	Font = Enum.Font.GothamBold, TextSize = 11,
+}, topBar)
+corner(pageBtn, 6)
+
+local collapseBtn = make("TextButton", {
+	Size = UDim2.fromOffset(26, 26), Position = UDim2.new(1, -34, 0, 9),
+	BackgroundColor3 = THEME.card, Text = "−", TextColor3 = THEME.text,
+	Font = Enum.Font.GothamBold, TextSize = 16,
+}, topBar)
+corner(collapseBtn, 6)
+
+updateStatus = function()
+	local function set(text, color) statusLbl.Text, statusLbl.TextColor3 = text, color end
+	if actionRunning then set("LAUNCHING...", THEME.purple) return end
+	if not active then set("STOPPED • Press Green (E)", THEME.yellow) return end
+	local maxStr = state.unlimitedCount and "ALL" or tostring(state.count)
+	if state.stopped then set(string.format("FROZEN • %d Bricks", #entries), THEME.yellow) return end
+
+	local inPos = 0
+	for _, e in ipairs(entries) do
+		if e.part.Parent and (e.part.Position - e.a1.WorldPosition).Magnitude <= 5 then inPos += 1 end
+	end
+	local own = string.format(" • OWN %d", ownedCount)
+
+	if state.hurricane then
+		set(string.format("HURRICANE • %d%s", #entries, own), THEME.orange)
+	elseif state.currentPage == 3 then
+		set(string.format("HANDS [%s] • %d", state.handPose, #entries), THEME.cyan)
+	elseif state.arrangement == "Parasitic Worm" then
+		set(string.format("WORM %s %s", wormCoil and "COILED" or "CHASING", wormTargetName), wormCoil and THEME.red or THEME.green)
+	elseif state.arrangement == "Wild Tornado" then
+		set(string.format("TORNADO %s %s", tornadoWrap and "WRAPPED" or "CHASING", tornadoTargetName), tornadoWrap and THEME.red or THEME.orange)
+	elseif state.arrangement == "Marching Block" then
+		if marchNotOneStud then
+			set("MARCH • needs to be 1 stud", THEME.red)
+		else
+			set(string.format("MARCH [%s] • %d%s", marchAction:upper(), #entries, own), THEME.cyan)
+		end
+	elseif state.arrangement == "Face" then
+		local c = (state.faceExpression == "Mad" and THEME.red) or (state.faceExpression == "Happy" and THEME.green) or THEME.yellow
+		set(string.format("FACE [%s] • %d", state.faceExpression, #entries), c)
+	elseif state.arrangement == "Shrine" or state.domainActive then
+		if #entries < DOMAIN_MIN_BRICKS then
+			set(string.format("DOMAIN NEED %d/%d", #entries, DOMAIN_MIN_BRICKS), THEME.orange)
+		else
+			set(string.format("SEMI-SPHERE DOMAIN • %d", #entries), THEME.purple)
+		end
+	elseif state.currentPage == 2 then
+		local who = state.targetPlayer and ("@" .. state.targetPlayer.Name) or "@Self"
+		set(string.format("%s • %d / %s", who, inPos, maxStr), THEME.pink)
+	elseif state.movement == "Drag / Place" then
+		set(string.format("DRAG • %d / %s", inPos, maxStr), THEME.cyan)
+	elseif inPos < #entries then
+		set(string.format("PULL %d/%d (%s)%s", inPos, #entries, maxStr, own), THEME.orange)
+	else
+		set(string.format("LOCKED • %d (%s)%s", #entries, maxStr, own), THEME.green)
+	end
+end
+
+local draggingPanel, dragStart, startPos = false, nil, nil
+connect(dragZone.InputBegan, function(input)
+	if isPress(input) then
+		draggingPanel = true
+		dragStart, startPos = input.Position, panel.Position
+	end
+end)
+connect(UIS.InputChanged, function(input)
+	if draggingPanel and isMove(input) then
+		local d = input.Position - dragStart
+		panel.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+	end
+end)
+connect(UIS.InputEnded, function(input)
+	if isPress(input) then
+		draggingPanel = false
+		draggingWorldTarget = false
+	end
+end)
+
+---------------------------------------------------------------- hand pad (page 3)
+local handPad = make("Frame", {
+	Size = UDim2.fromOffset(210, 110),
+	Position = UDim2.new(1, -226, 1, -126),
+	BackgroundColor3 = THEME.bg, BackgroundTransparency = 0.12,
+	ClipsDescendants = true, Visible = false,
+}, gui)
+corner(handPad, 10)
+make("UIStroke", {Color = THEME.cyan, Thickness = 1.2}, handPad)
+coat(handPad, 10, {THEME.cyan, THEME.blue, THEME.purple})
+make("TextLabel", {
+	Size = UDim2.new(1, -12, 0, 18), Position = UDim2.fromOffset(6, 3),
+	Text = "DRAG HANDS • TAP TO POSE", TextColor3 = THEME.subtext,
+	Font = Enum.Font.GothamBold, TextSize = 9,
+}, handPad)
+
+local function handSquare(label, isLeft, pos)
+	local sq = make("TextButton", {
+		Size = UDim2.fromOffset(68, 68), Position = pos,
+		BackgroundColor3 = isLeft and THEME.blue or THEME.purple,
+		Text = label .. "\n[" .. state.handPose .. "]",
+		TextColor3 = THEME.text, Font = Enum.Font.GothamBold, TextSize = 10,
+		TextWrapped = true, AutoButtonColor = false,
+	}, handPad)
+	corner(sq, 10)
+	make("UIStroke", {Color = Color3.new(1, 1, 1), Transparency = 0.4, Thickness = 1.5}, sq)
+
+	local dragging, moved, dStart, sStart = false, 0, nil, nil
+	connect(sq.InputBegan, function(input)
+		if isPress(input) then
+			dragging, moved = true, 0
+			dStart, sStart = input.Position, sq.Position
+		end
+	end)
+	connect(UIS.InputChanged, function(input)
+		if dragging and isMove(input) then
+			local d = input.Position - dStart
+			moved = math.max(moved, d.Magnitude)
+			local maxX = math.max(0, handPad.AbsoluteSize.X - sq.AbsoluteSize.X)
+			local maxY = math.max(20, handPad.AbsoluteSize.Y - sq.AbsoluteSize.Y)
+			local nx = math.clamp(sStart.X.Offset + d.X, 0, maxX)
+			local ny = math.clamp(sStart.Y.Offset + d.Y, 20, maxY)
+			sq.Position = UDim2.fromOffset(nx, ny)
+
+			local normX = (maxX > 0) and ((nx / maxX) * 2 - 1) or 0
+			local normY = (maxY > 20) and (1 - ((ny - 20) / (maxY - 20)) * 2) or 0
+			local offset = Vector3.new(normX * 14, normY * 9 + state.height * 0.4, -8 - math.abs(normY) * 3)
+			if isLeft then state.leftHandOffset = offset else state.rightHandOffset = offset end
+			if active and state.currentPage == 3 then layout() end
+		end
+	end)
+	connect(UIS.InputEnded, function(input)
+		if dragging and isPress(input) then
+			dragging = false
+			if moved < 6 then cycleHandPose() end
+		end
+	end)
+	return sq
+end
+
+local leftSq = handSquare("LEFT HAND", true, UDim2.fromOffset(18, 28))
+local rightSq = handSquare("RIGHT HAND", false, UDim2.fromOffset(124, 28))
+
+updateHandPad = function()
+	handPad.Visible = state.currentPage == 3
+	leftSq.Text = "LEFT HAND\n[" .. state.handPose .. "]"
+	rightSq.Text = "RIGHT HAND\n[" .. state.handPose .. "]"
+end
+
+---------------------------------------------------------------- pages
+local function createPage()
+	local s = make("ScrollingFrame", {
+		Position = UDim2.fromOffset(0, 46), Size = UDim2.new(1, 0, 1, -46),
+		BackgroundTransparency = 1, ScrollBarThickness = 8,
+		ScrollBarImageColor3 = THEME.accentBright,
+		CanvasSize = UDim2.new(0, 0, 0, 2000),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+		ScrollingEnabled = true,
+	}, panel)
+	local ll = make("UIListLayout", {Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, s)
+	make("UIPadding", {PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 14), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 12)}, s)
+	connect(ll:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+		s.CanvasSize = UDim2.new(0, 0, 0, ll.AbsoluteContentSize.Y + 320)
+	end)
+	return s
+end
+
+local pages = {createPage(), createPage(), createPage(), createPage()}
+local expanded = true
+
+local function refreshPages()
+	for i, p in ipairs(pages) do
+		p.Visible = expanded and state.currentPage == i
+	end
+end
+refreshPages()
+
+connect(collapseBtn.Activated, function()
+	expanded = not expanded
+	collapseBtn.Text = expanded and "−" or "+"
+	refreshPages()
+	TweenService:Create(panel, TweenInfo.new(0.25, Enum.EasingStyle.Quart), {
+		Size = expanded and UDim2.fromOffset(PANEL_W, PANEL_H) or UDim2.fromOffset(PANEL_W, 44),
+	}):Play()
+end)
+
+local PAGE_INFO = {
+	{title = "PAGE 1 • SELF", next = "P2", color = THEME.accent, titleColor = THEME.text},
+	{title = "PAGE 2 • TARGET", next = "P3", color = THEME.pink, titleColor = THEME.pink},
+	{title = "PAGE 3 • HANDS", next = "P4", color = THEME.cyan, titleColor = THEME.cyan},
+	{title = "PAGE 4 • PART NAME", next = "P1", color = THEME.green, titleColor = THEME.green},
+}
+
+connect(pageBtn.Activated, function()
+	state.currentPage = (state.currentPage % 4) + 1
+	local info = PAGE_INFO[state.currentPage]
+	titleLbl.Text, titleLbl.TextColor3 = info.title, info.titleColor
+	pageBtn.Text, pageBtn.BackgroundColor3 = info.next, info.color
+	refreshPages()
+	updateHandPad()
+	updateMarker()
+	if active then layout() end
+	updateStatus()
+end)
+
+---------------------------------------------------------------- controls
+local function registerSync(key, fn)
+	syncControls[key] = syncControls[key] or {}
+	table.insert(syncControls[key], fn)
+end
+
+local function buildControls(scroll, mode)
+	local order = 0
+	local function nextOrder() order += 1 return order end
+
+	local function header(text, color)
+		make("TextLabel", {
+			LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 18),
+			Text = string.upper(text), TextColor3 = color or THEME.subtext,
+			Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
+		}, scroll)
+	end
+
+	local function options(key, names, default, color, onPick)
+		local rows = math.ceil(#names / 2)
+		local totalH = rows * 28 + math.max(0, rows - 1) * 6
+		local holder = make("Frame", {LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, totalH), BackgroundTransparency = 1}, scroll)
+		make("UIGridLayout", {CellSize = UDim2.new(0.5, -4, 0, 28), CellPadding = UDim2.fromOffset(8, 6), SortOrder = Enum.SortOrder.LayoutOrder}, holder)
+		local buttons = {}
+		local function show(name)
+			for n, b in pairs(buttons) do
+				TweenService:Create(b, TweenInfo.new(0.15), {BackgroundColor3 = (n == name) and color or THEME.card}):Play()
+			end
+		end
+		for idx, name in ipairs(names) do
+			local b = make("TextButton", {
+				LayoutOrder = idx, Text = name, TextColor3 = THEME.text,
+				Font = Enum.Font.GothamMedium, TextSize = 12, BackgroundColor3 = THEME.card,
+			}, holder)
+			corner(b, 8)
+			make("UIStroke", {Color = THEME.accentBright, Transparency = 0.75, Thickness = 1}, b)
+			buttons[name] = b
+			connect(b.Activated, function()
+				broadcast(key, name)
+				onPick(name)
+			end)
+		end
+		show(default)
+		registerSync(key, show)
+	end
+
+	local function toggle(key, label, default, onToggle)
+		local row = make("TextButton", {LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = THEME.card, Text = ""}, scroll)
+		corner(row, 6)
+		make("TextLabel", {
+			Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -60, 1, 0),
+			Text = label, TextColor3 = THEME.text, Font = Enum.Font.GothamMedium,
+			TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+		}, row)
+		local pill = make("Frame", {Size = UDim2.fromOffset(36, 18), Position = UDim2.new(1, -46, 0.5, -9)}, row)
+		corner(pill, 9)
+		local knob = make("Frame", {Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Color3.new(1, 1, 1)}, pill)
+		corner(knob, 7)
+		local value = default
+		local function show(v)
+			value = v
+			pill.BackgroundColor3 = v and THEME.accent or Color3.fromRGB(60, 60, 75)
+			knob.Position = v and UDim2.fromOffset(20, 2) or UDim2.fromOffset(2, 2)
+		end
+		show(default)
+		registerSync(key, show)
+		connect(row.Activated, function()
+			onToggle(not value)
+		end)
+	end
+
+	local function textInput(key, label, default, onEnter, fallback)
+		local row = make("Frame", {LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = THEME.card}, scroll)
+		corner(row, 6)
+		make("TextLabel", {
+			Position = UDim2.fromOffset(10, 0), Size = UDim2.new(0.45, 0, 1, 0),
+			Text = label, TextColor3 = THEME.text, Font = Enum.Font.GothamMedium,
+			TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+		}, row)
+		local box = make("TextBox", {
+			Size = UDim2.new(0.5, -10, 0, 22), Position = UDim2.new(0.5, 0, 0.5, -11),
+			BackgroundColor3 = THEME.bg, TextColor3 = THEME.text, Font = Enum.Font.GothamBold,
+			TextSize = 12, Text = default, ClearTextOnFocus = false,
+		}, row)
+		corner(box, 4)
+		registerSync(key, function(t) box.Text = t end)
+		connect(box.FocusLost, function()
+			if box.Text ~= "" then
+				broadcast(key, box.Text)
+				onEnter(box.Text)
+			else
+				box.Text = fallback()
+			end
+		end)
+	end
+
+	local function slider(key, name, min, max, default, isInt, onChange)
+		local holder = make("Frame", {LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1}, scroll)
+		make("TextLabel", {
+			Size = UDim2.new(0.65, 0, 0, 18), Text = name, TextColor3 = THEME.text,
+			Font = Enum.Font.GothamMedium, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+		}, holder)
+		local valLbl = make("TextLabel", {
+			Size = UDim2.new(0.35, 0, 0, 18), Position = UDim2.new(0.65, 0, 0, 0),
+			TextColor3 = THEME.accentBright, Font = Enum.Font.GothamBold,
+			TextSize = 12, TextXAlignment = Enum.TextXAlignment.Right,
+		}, holder)
+		local bar = make("TextButton", {
+			Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 14),
+			BackgroundColor3 = THEME.card, Text = "", AutoButtonColor = false,
+		}, holder)
+		corner(bar, 7)
+		local fill = make("Frame", {BackgroundColor3 = Color3.new(1, 1, 1)}, bar)
+		corner(fill, 7)
+		make("UIGradient", {Color = ColorSequence.new(THEME.accent, THEME.cyan)}, fill)
+
+		local function show(v)
+			fill.Size = UDim2.new(math.clamp((v - min) / (max - min), 0, 1), 0, 1, 0)
+			valLbl.Text = isInt and tostring(v) or string.format("%.1f", v)
+		end
+		show(default)
+		registerSync(key, show)
+
+		local dragging, pending, startPos = false, false, nil
+		local function setFromX(x)
+			local r = math.clamp((x - bar.AbsolutePosition.X) / math.max(1, bar.AbsoluteSize.X), 0, 1)
+			local v = min + (max - min) * r
+			v = isInt and math.floor(v + 0.5) or math.floor(v * 10 + 0.5) / 10
+			broadcast(key, v)
+			onChange(v)
+		end
+		-- sideways drag = slider, up/down drag = scroll the menu
+		connect(bar.InputBegan, function(input)
+			if isPress(input) then pending, startPos = true, input.Position end
+		end)
+		connect(UIS.InputChanged, function(input)
+			if not isMove(input) then return end
+			if pending then
+				local d = input.Position - startPos
+				if math.abs(d.X) > 5 or math.abs(d.Y) > 5 then
+					pending = false
+					if math.abs(d.X) >= math.abs(d.Y) then
+						dragging = true
+						scroll.ScrollingEnabled = false
+						setFromX(input.Position.X)
+					end
+				end
+			elseif dragging then
+				setFromX(input.Position.X)
+			end
+		end)
+		connect(UIS.InputEnded, function(input)
+			if not isPress(input) then return end
+			if pending then
+				pending = false
+				setFromX(startPos.X)
+			end
+			dragging = false
+			scroll.ScrollingEnabled = true
+		end)
+	end
+
+	if mode == "parts" then
+		header("Grab Mode (All Unanchored vs Named)", THEME.green)
+		toggle("grabAnyName", "Grab All Unanchored Parts", state.grabAnyName, function(v)
+			state.grabAnyName = v
+			broadcast("grabAnyName", v)
+			if active then grab() end
+			updateStatus()
+		end)
+		header("Target Part Name (when Grab All is off)", THEME.cyan)
+		textInput("brickName", "Part Name", state.brickName, function(t)
+			state.brickName = t
+			state.grabAnyName = false
+			broadcast("grabAnyName", false)
+			if active then grab() end
+			updateStatus()
+		end, function() return state.brickName end)
+		toggle("exactName", "Exact Name Match", state.exactName, function(v)
+			state.exactName = v
+			broadcast("exactName", v)
+			if active then grab() end
+		end)
+		header("Quick Common Part Names", THEME.accentBright)
+		options("brickNamePreset", {"Brick", "Part", "Block", "MeshPart", "Union", "Wedge", "Ball", "Cylinder"}, state.brickName, THEME.green, function(chosen)
+			state.brickName = chosen
+			state.grabAnyName = false
+			broadcast("brickName", chosen)
+			broadcast("grabAnyName", false)
+			if active then grab() end
+			updateStatus()
+		end)
+		header("Nearby Unanchored Part Names (Tap to Pick)", THEME.yellow)
+		local listHolder = make("Frame", {
+			LayoutOrder = nextOrder(),
+			Size = UDim2.new(1, 0, 0, 180),
+			BackgroundColor3 = THEME.card,
+		}, scroll)
+		corner(listHolder, 8)
+		make("UIStroke", {Color = THEME.accentBright, Transparency = 0.75, Thickness = 1}, listHolder)
+		local listScroll = make("ScrollingFrame", {
+			Size = UDim2.new(1, -8, 1, -8),
+			Position = UDim2.fromOffset(4, 4),
+			BackgroundTransparency = 1,
+			ScrollBarThickness = 5,
+			ScrollBarImageColor3 = THEME.green,
+			CanvasSize = UDim2.new(0, 0, 0, 200),
+		}, listHolder)
+		local listLayout = make("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, listScroll)
+		connect(listLayout:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+			listScroll.CanvasSize = UDim2.new(0, 0, 0, listLayout.AbsoluteContentSize.Y + 140)
+		end)
+
+		local function refreshNearbyNames()
+			for _, ch in ipairs(listScroll:GetChildren()) do
+				if ch:IsA("TextButton") then ch:Destroy() end
+			end
+			local root = getRoot()
+			local counts = {}
+			if root then
+				local okQ, nearby = pcall(function()
+					return workspace:GetPartBoundsInRadius(root.Position, currentRadius(), overlap)
+				end)
+				if okQ and type(nearby) == "table" then
+					for _, p in ipairs(nearby) do
+						if not p:IsA("Terrain") and not p.Anchored and not (p.AssemblyRootPart and p.AssemblyRootPart.Anchored) and not isCharacterPart(p) then
+							counts[p.Name] = (counts[p.Name] or 0) + 1
+						end
+					end
+				end
+			end
+			local sorted = {}
+			for name, cnt in pairs(counts) do
+				sorted[#sorted + 1] = {name = name, count = cnt}
+			end
+			table.sort(sorted, function(a, b) return a.count > b.count end)
+			for idx, item in ipairs(sorted) do
+				local isSel = (not state.grabAnyName) and (state.brickName:lower() == item.name:lower())
+				local btn = make("TextButton", {
+					LayoutOrder = idx,
+					Size = UDim2.new(1, -6, 0, 26),
+					BackgroundColor3 = isSel and THEME.green or THEME.bg,
+					Text = string.format("%s  (%d)", item.name, item.count),
+					TextColor3 = THEME.text,
+					Font = Enum.Font.GothamMedium,
+					TextSize = 11,
+				}, listScroll)
+				corner(btn, 6)
+				connect(btn.Activated, function()
+					state.brickName = item.name
+					state.grabAnyName = false
+					broadcast("brickName", item.name)
+					broadcast("grabAnyName", false)
+					if active then grab() end
+					refreshNearbyNames()
+					updateStatus()
+				end)
+			end
+		end
+
+		local scanNamesBtn = make("TextButton", {
+			LayoutOrder = nextOrder(),
+			Size = UDim2.new(1, 0, 0, 30),
+			BackgroundColor3 = THEME.accent,
+			Text = "REFRESH NEARBY PART NAMES",
+			TextColor3 = THEME.text,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+		}, scroll)
+		corner(scanNamesBtn, 6)
+		connect(scanNamesBtn.Activated, refreshNearbyNames)
+		task.defer(refreshNearbyNames)
+		return
+	end
+
+	if mode == "hands" then
+		header("Hands Builder & Poses", THEME.cyan)
+		local mk = make("TextButton", {
+			LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = THEME.green,
+			Text = "MAKE HANDS (GRAB & BUILD)", TextColor3 = THEME.bg,
+			Font = Enum.Font.GothamBold, TextSize = 11,
+		}, scroll)
+		corner(mk, 6)
+		connect(mk.Activated, makeHands)
+		options("handPose", HAND_POSES, state.handPose, THEME.cyan, function(name)
+			state.handPose = name
+			updateHandPad()
+			if active and state.currentPage == 3 then layout() end
+			updateStatus()
+		end)
+	end
+
+	if mode == "target" then
+		header("Select Who Gets The Bricks", THEME.pink)
+		local box = make("Frame", {
+			LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 68),
+			BackgroundColor3 = THEME.card,
+		}, scroll)
+		corner(box, 6)
+		make("UIGridLayout", {CellSize = UDim2.new(0.5, -4, 0, 26), CellPadding = UDim2.fromOffset(6, 6), SortOrder = Enum.SortOrder.LayoutOrder}, box)
+		make("UIPadding", {PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6)}, box)
+
+		local function refreshPlayers()
+			for _, ch in ipairs(box:GetChildren()) do
+				if ch:IsA("TextButton") then ch:Destroy() end
+			end
+			local pList = Players:GetPlayers()
+			local rows = math.max(1, math.ceil(#pList / 2))
+			box.Size = UDim2.new(1, 0, 0, rows * 26 + math.max(0, rows - 1) * 6 + 12)
+
+			for idx, p in ipairs(pList) do
+				local selected = (state.targetPlayer == p) or (state.targetPlayer == nil and p == player)
+				local b = make("TextButton", {
+					LayoutOrder = (p == player) and 0 or idx,
+					BackgroundColor3 = selected and THEME.pink or THEME.bg,
+					Text = (p == player) and ("You (" .. p.DisplayName .. ")") or p.DisplayName,
+					TextColor3 = THEME.text, Font = Enum.Font.GothamMedium, TextSize = 11,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+				}, box)
+				corner(b, 5)
+				connect(b.Activated, function()
+					state.targetPlayer = (p ~= player) and p or nil
+					refreshPlayers()
+					updateStatus()
+				end)
+			end
+		end
+		refreshPlayers()
+		connect(Players.PlayerAdded, function() task.defer(refreshPlayers) end)
+		connect(Players.PlayerRemoving, function(leaving)
+			if state.targetPlayer == leaving then state.targetPlayer = nil end
+			task.defer(refreshPlayers)
+			updateStatus()
+		end)
+	end
+
+	if mode ~= "hands" then
+		header("Arrangement Shape")
+		options("arrangement", arrangementNames, state.arrangement, THEME.accent, function(n)
+			local wasHurricane = state.hurricane
+			if n ~= "Hurricane" then lastArrangement = n end
+			state.arrangement = n
+			state.domainActive = (n == "Shrine")
+			resetWorldModes()
+			if n == "Hurricane" then
+				setHurricane(true)
+
+			else
+				if wasHurricane then setHurricane(false) end
+				if active then adjustCount() else layout() end
+			end
+			updateStatus()
+		end)
+		textInput("textInput", "Shape Text", state.textInput, function(t)
+			state.textInput = t
+			textKey = nil
+			rebuildTextCells(t, #entries)
+			if state.arrangement ~= "Text" then
+				state.arrangement = "Text"
+				state.domainActive = false
+				broadcast("arrangement", "Text")
+			end
+			if state.hurricane then setHurricane(false) end
+			if active then adjustCount() else layout() end
+		end, function() return state.textInput end)
+
+		header("Domain Expansion (Semi-Sphere • " .. DOMAIN_MIN_BRICKS .. " Bricks)", THEME.purple)
+		local domainBtn = make("TextButton", {
+			LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = THEME.purple,
+			Text = "DOMAIN EXPANSION (B)", TextColor3 = THEME.text,
+			Font = Enum.Font.GothamBold, TextSize = 11,
+		}, scroll)
+		corner(domainBtn, 6)
+		connect(domainBtn.Activated, triggerDomainExpansion)
+
+		local flingBtn = make("TextButton", {
+			LayoutOrder = nextOrder(), Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = THEME.orange,
+			Text = "FLING INSIDE DOMAIN", TextColor3 = THEME.bg,
+			Font = Enum.Font.GothamBold, TextSize = 11,
+		}, scroll)
+		corner(flingBtn, 6)
+		connect(flingBtn.Activated, flingDomainBricks)
+	end
+
+	header("Motion Mode (pick 'Drag / Place' then tap the world)")
+	options("movement", movementNames, state.movement, THEME.accent, function(n)
+		state.movement = n
+		if n == "Drag / Place" and not active then grab() else updateMarker() updateStatus() end
+	end)
+
+	header("Parameters")
+	slider("pull", "Pull Strength", 1, 10, state.pull, true, function(v) state.pull = v end)
+	slider("hurricaneRadius", "Hurricane Radius", 10, 150, state.hurricaneRadius, true, function(v)
+		state.hurricaneRadius = v
+		if active and state.hurricane then autoGrab() end
+	end)
+	slider("chaos", "Hurricane Fling Chaos", 1, 10, state.chaos, true, function(v) state.chaos = v end)
+	toggle("unlimitedCount", "Unlimited Bricks", state.unlimitedCount, function(v)
+		state.unlimitedCount = v
+		broadcast("unlimitedCount", v)
+		if active then autoGrab() adjustCount() end
+		updateStatus()
+	end)
+	slider("radius", "Shape / Hand Size", 2, 60, state.radius, false, function(v) state.radius = v layout() end)
+	slider("spacing", "Spacing (extra gap)", -3, 20, state.spacing, false, function(v)
+		state.spacing = v
+		textKey = nil
+		layout()
+	end)
+	slider("speed", "Speed", -8, 8, state.speed, false, function(v) state.speed = v end)
+	slider("height", "Height Offset", -10, 40, state.height, false, function(v) state.height = v end)
+	slider("orbitDist", "Orbit Distance", 0, 60, state.orbitDist, false, function(v) state.orbitDist = v end)
+	slider("count", "Brick Limit (when Unlimited is off)", 1, 1000, state.count, true, function(v)
+		state.count = v
+		if not state.unlimitedCount then adjustCount() end
+	end)
+	slider("grabRadius", "Grab Radius", 10, 1000, state.grabRadius, true, function(v)
+		state.grabRadius = v
+		if active and not state.hurricane then autoGrab() end
+	end)
+
+	header("Target Part & Physics")
+	textInput("brickName", "Part Name", state.brickName, function(t)
+		state.brickName = t
+		if active then grab() end
+	end, function() return state.brickName end)
+	toggle("exactName", "Exact Name Match", state.exactName, function(v)
+		state.exactName = v
+		broadcast("exactName", v)
+		if active then grab() end
+	end)
+	toggle("grabAnyName", "Grab Any Unanchored Part", state.grabAnyName, function(v)
+		state.grabAnyName = v
+		broadcast("grabAnyName", v)
+		if active then grab() end
+	end)
+	toggle("pulse", "Pulse / Breathe Size", state.pulse, function(v)
+		state.pulse = v
+		broadcast("pulse", v)
+		if not v then layout() end
+	end)
+end
+
+buildControls(pages[1], "self")
+buildControls(pages[2], "target")
+buildControls(pages[3], "hands")
+buildControls(pages[4], "parts")
+
+---------------------------------------------------------------- press effects
+local BURST_COLORS = {THEME.cyan, THEME.accentBright, THEME.pink, THEME.purple, THEME.green}
+
+local function insideGui(pos)
+	local pp, ps = panel.AbsolutePosition, panel.AbsoluteSize
+	if pos.X >= pp.X and pos.X <= pp.X + ps.X and pos.Y >= pp.Y and pos.Y <= pp.Y + ps.Y then
+		return true
+	end
+	if handPad.Visible then
+		local hp, hs = handPad.AbsolutePosition, handPad.AbsoluteSize
+		return pos.X >= hp.X and pos.X <= hp.X + hs.X and pos.Y >= hp.Y and pos.Y <= hp.Y + hs.Y
+	end
+	return false
+end
+
+local function burst(pos)
+	local ring = make("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(pos.X, pos.Y),
+		Size = UDim2.fromOffset(6, 6), BackgroundTransparency = 1, ZIndex = 10, Active = false,
+	}, gui)
+	corner(ring, 100)
+	local ringStroke = make("UIStroke", {Color = THEME.cyan, Thickness = 2, Transparency = 0.1}, ring)
+	local info = TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	TweenService:Create(ring, info, {Size = UDim2.fromOffset(52, 52)}):Play()
+	TweenService:Create(ringStroke, info, {Transparency = 1}):Play()
+	task.delay(0.5, function() ring:Destroy() end)
+
+	for _ = 1, 10 do
+		local sz = math.random(3, 6)
+		local p = make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(pos.X, pos.Y),
+			Size = UDim2.fromOffset(sz, sz), ZIndex = 10, Active = false,
+			BackgroundColor3 = BURST_COLORS[math.random(#BURST_COLORS)],
+		}, gui)
+		corner(p, sz)
+		local a = math.random() * math.pi * 2
+		local d = math.random(20, 52)
+		TweenService:Create(p, TweenInfo.new(0.4 + math.random() * 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Position = UDim2.fromOffset(pos.X + math.cos(a) * d, pos.Y + math.sin(a) * d),
+			BackgroundTransparency = 1,
+			Size = UDim2.fromOffset(1, 1),
+		}):Play()
+		task.delay(0.8, function() p:Destroy() end)
+	end
+end
+
+connect(UIS.InputBegan, function(input)
+	if isPress(input) and insideGui(input.Position) then burst(input.Position) end
+end)
+
+---------------------------------------------------------------- input
+connect(UIS.InputBegan, function(input, processed)
+	if processed then return end
+
+	local k = input.KeyCode
+	if k == Enum.KeyCode.R then release()
+	elseif k == Enum.KeyCode.E then grab()
+	elseif k == Enum.KeyCode.F then explode()
+	elseif k == Enum.KeyCode.T then resetToOriginal()
+	elseif k == Enum.KeyCode.V then shootUp()
+	elseif k == Enum.KeyCode.B then triggerDomainExpansion()
+	elseif k == Enum.KeyCode.H then toggleHurricane() end
+
+	if placeMode() and active and not draggingPanel and isPress(input) then
+		draggingWorldTarget = true
+		local hit = raycastWorldPos(input.Position)
+		if hit then
+			customTargetPos = hit
+			targetMarker.Position = hit
+		end
+	end
+end)
+
+connect(UIS.InputChanged, function(input)
+	if draggingWorldTarget and placeMode() and active and isMove(input) then
+		local hit = raycastWorldPos(input.Position)
+		if hit then
+			customTargetPos = hit
+			targetMarker.Position = hit
+		end
+	end
+end)
+
+---------------------------------------------------------------- cleanup + start
+ENV.BrickCtrlCleanup = function()
+	running = false
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	for _, e in ipairs(entries) do pcall(destroyEntry, e) end
+	frame:Destroy()
+	targetMarker:Destroy()
+	gui:Destroy()
+	local hist = guiParent and guiParent:FindFirstChild("BrickRecentHistory")
+	if hist then pcall(function() hist:Destroy() end) end
+end
+
+-- No autoexec folder? This re-launches the script after you teleport / hop servers.
+-- (needs queue_on_teleport + readfile, and BrickControls.lua saved in your executor's workspace folder)
+pcall(function()
+	if type(queue_on_teleport) == "function" and type(readfile) == "function"
+		and type(isfile) == "function" and isfile("BrickControls.lua") then
+		queue_on_teleport([[
+			local ok, src = pcall(readfile, "BrickControls.lua")
+			if ok and src then
+				local f = loadstring(src, "=BrickControls")
+				if f then pcall(f) end
+			end
+		]])
+	end
+end)
+
+---------------------------------------------------------------- Anti-Blind Watcher (disables "Blind" ScreenGui in PlayerGui when enabled)
+local function watchBlindGui()
+	local pGui = player:FindFirstChildOfClass("PlayerGui")
+	if not pGui then
+		pGui = player:WaitForChild("PlayerGui", 15)
+	end
+	if not pGui then return end
+
+	local hookedGuis = setmetatable({}, {__mode = "k"})
+
+	local function enforceDisabled(guiObj)
+		if guiObj and guiObj:IsA("ScreenGui") and guiObj.Name == "Blind" and guiObj.Enabled then
+			guiObj.Enabled = false
+		end
+	end
+
+	local function bindBlindGui(guiObj)
+		if not guiObj or not guiObj:IsA("ScreenGui") or guiObj.Name ~= "Blind" then return end
+		enforceDisabled(guiObj)
+		if hookedGuis[guiObj] then return end
+		hookedGuis[guiObj] = true
+		connect(guiObj:GetPropertyChangedSignal("Enabled"), function()
+			enforceDisabled(guiObj)
+		end)
+	end
+
+	for _, child in ipairs(pGui:GetChildren()) do
+		bindBlindGui(child)
+	end
+
+	connect(pGui.ChildAdded, function(child)
+		bindBlindGui(child)
+	end)
+
+	-- Periodic backup sweep in case "Blind" is toggled or re-enabled outside property signals
+	task.spawn(function()
+		while running do
+			task.wait(0.25)
+			local b = pGui:FindFirstChild("Blind")
+			if b then
+				bindBlindGui(b)
+				enforceDisabled(b)
+			end
+		end
+	end)
+end
+
+task.spawn(watchBlindGui)
+
+---------------------------------------------------------------- Freeze Command ("freeze" -> equip all items, say ";disarm", and instantly respawn)
+local function sendDisarmChat()
+	pcall(function()
+		local TextChatService = game:GetService("TextChatService")
+		if TextChatService and TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+			local channels = TextChatService:FindFirstChild("TextChannels")
+			if channels then
+				for _, ch in ipairs(channels:GetChildren()) do
+					if ch:IsA("TextChannel") then
+						local ok = pcall(function() ch:SendAsync(";disarm") end)
+						if ok then break end
+					end
+				end
+			end
+		end
+	end)
+	pcall(function()
+		local ReplicatedStorage = game:GetService("ReplicatedStorage")
+		local events = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+		local sayMsg = events and events:FindFirstChild("SayMessageRequest")
+		if sayMsg then
+			sayMsg:FireServer(";disarm", "All")
+		end
+	end)
+end
+
+local function equipAllItems()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if not char or not hum or not backpack then return end
+
+	for _, item in ipairs(backpack:GetChildren()) do
+		if item:IsA("Tool") then
+			pcall(function()
+				hum:EquipTool(item)
+			end)
+		end
+	end
+end
+
+local function instantRespawn()
+	local char = player.Character
+	if not char then return end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.Health = 0
+		pcall(function() hum:ChangeState(Enum.HumanoidStateType.Dead) end)
+	end
+	pcall(function() char:BreakJoints() end)
+	pcall(function()
+		if typeof(replicatesignal) == "function" and hum and hum.Died then
+			replicatesignal(hum.Died)
+		end
+	end)
+end
+
+local function executeFreezeCommand()
+	equipAllItems()
+	sendDisarmChat()
+	task.delay(0.05, function()
+		equipAllItems()
+		instantRespawn()
+	end)
+end
+
+local function handleFreezeChatMessage(msg)
+	if type(msg) ~= "string" then return end
+	local clean = msg:lower():match("^%s*(.-)%s*$") or ""
+	if clean == "freeze" or clean:find("%f[%a]freeze%f[%A]") then
+		executeFreezeCommand()
+	end
+end
+
+connect(player.Chatted, handleFreezeChatMessage)
+pcall(function()
+	local TextChatService = game:GetService("TextChatService")
+	if TextChatService and TextChatService.MessageReceived then
+		connect(TextChatService.MessageReceived, function(textChatMsg)
+			if textChatMsg.TextSource and textChatMsg.TextSource.UserId == player.UserId then
+				handleFreezeChatMessage(textChatMsg.Text)
+			end
+		end)
+	end
+end)
+
+
+---------------------------------------------------------------- Recent History Tab / Window (shows additions, removals, and line counts per V number on execution)
+local RECENT_HISTORY_VERSIONS = {
+	{
+		ver = "V70",
+		lines = 3709,
+		added = {
+			"Reverted Marching Block removal and updated isCharacterPart() to ignore in-game ;clones character rigs/Humanoids and Clone models so client-sided clones are never grabbed",
+		},
+		removed = {},
+	},
+	{
+		ver = "V69",
+		lines = 3689,
+		added = {
+			"Increased ScrollingFrame canvas travel depth (+320 px on pages, +140 px on part list, +260 px on history) without resizing any buttons or options",
+		},
+		removed = {},
+	},
+	{
+		ver = "V68",
+		lines = 3681,
+		added = {
+			"Set script to grab all unanchored parts by default (grabAnyName = true without size limit)",
+			"Added Page 4 (PAGE 4 • PART NAME) to pick/filter specific part names, presets, or scan nearby unanchored part names",
+		},
+		removed = {
+			"Wiggly Stick arrangement and belt/whip physics state",
+		},
+	},
+	{
+		ver = "V67",
+		lines = 3688,
+		added = {
+			"Pinned Wiggly Stick snugly to your front waist like a belt with the back anchored and front wiggling slowly",
+		},
+		removed = {},
+	},
+	{
+		ver = "V66",
+		lines = 3677,
+		added = {
+			"Slowed down the Wiggly Stick whip pulse, spring follow chain, and swish swing to a very slow motion",
+		},
+		removed = {},
+	},
+	{
+		ver = "V65",
+		lines = 3669,
+		added = {
+			"Anchored the 5-stud Wiggly Stick right at your front waist (like a handbelt)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V64",
+		lines = 3659,
+		added = {
+			"Replaced multi-wave ripples with a single whip wave pulse traveling from back to front on Wiggly Stick",
+		},
+		removed = {},
+	},
+	{
+		ver = "V63",
+		lines = 3641,
+		added = {
+			"Tuned Wiggly Stick motion to snap and crack like a whip on movement with a traveling wave toward the front tip",
+		},
+		removed = {},
+	},
+	{
+		ver = "V62",
+		lines = 3621,
+		added = {
+			"Added sweeping \"swish\" arc motion when moving while keeping the 5-stud front placement and back-leads/front-follows wiggle",
+		},
+		removed = {},
+	},
+	{
+		ver = "V61",
+		lines = 3591,
+		added = {
+			"Flipped front and back ends of the 5-stud Wiggly Stick so the back leads first and the front follows with wiggle",
+		},
+		removed = {},
+	},
+	{
+		ver = "V60",
+		lines = 3582,
+		added = {
+			"Compacted Wiggly Stick into 5 studs and positioned it in front of you",
+		},
+		removed = {},
+	},
+	{
+		ver = "V59",
+		lines = 3571,
+		added = {
+			"Auto-grabbed bricks when selecting Wiggly Stick if not already active so the arrangement appears immediately",
+		},
+		removed = {},
+	},
+	{
+		ver = "V58",
+		lines = 3560,
+		added = {
+			"Updated Wiggly Stick so it stays still when idle and when moving sideways the back moves first while the front follows with extra wiggle",
+		},
+		removed = {},
+	},
+	{
+		ver = "V57",
+		lines = 3539,
+		added = {
+			"Oriented Wiggly Stick horizontally and added spring-damper sideways physics wiggle when moving body laterally",
+		},
+		removed = {},
+	},
+	{
+		ver = "V56",
+		lines = 3496,
+		added = {
+			"Added separate \"Wiggly Stick\" arrangement that wiggles while keeping the back (-Z) stiff/hard",
+		},
+		removed = {},
+	},
+	{
+		ver = "V55",
+		lines = 3479,
+		added = {
+			"Added wiggly stick motion while keeping the back side stiff/hard in buildLiveClone16",
+		},
+		removed = {},
+	},
+	{
+		ver = "V54",
+		lines = 3461,
+		added = {
+			"Added bendy-stick flex motion to limbs in buildLiveClone16",
+		},
+		removed = {},
+	},
+	{
+		ver = "V62",
+		lines = 3427,
+		added = {},
+		removed = {
+			"R6 mode override, R6 limb/torso special cases, and \"r6\"/\"r15\" chat rig switching",
+		},
+	},
+	{
+		ver = "V61",
+		lines = 3486,
+		added = {
+			"Made lower leg follow the top (upper) leg position in Marching Block while preserving limb rotation and torso/head alignment",
+		},
+		removed = {},
+	},
+	{
+		ver = "V60",
+		lines = 3473,
+		added = {
+			"Positioned torso targets closer to the top torso while preserving the 0.1-stud lift, 0.72-stud side pull, and 2-brick head",
+		},
+		removed = {},
+	},
+	{
+		ver = "V59",
+		lines = 3466,
+		added = {
+			"Cleaned up torso alignment to prevent warping or breaking while keeping the 0.1-stud lift and seam connection",
+		},
+		removed = {},
+	},
+	{
+		ver = "V58",
+		lines = 3459,
+		added = {
+			"Kept full limb rotation in R6 mode without elbow or knee joint splits",
+		},
+		removed = {},
+	},
+	{
+		ver = "V57",
+		lines = 3452,
+		added = {
+			"Removed joint/hinge pivot rotations on R6 while keeping the R15-style multi-part torso and limb layout",
+		},
+		removed = {},
+	},
+	{
+		ver = "V55",
+		lines = 3446,
+		added = {
+			"Fixed R6 torso and limb brick spacing to prevent overlapping or detaching across rigs",
+			"Added cross-rig limb/torso fallback mapping when switching between R6 and R15",
+		},
+		removed = {},
+	},
+	{
+		ver = "V54",
+		lines = 3412,
+		added = {
+			"Chat commands to switch Marching Block rig mode when saying \"r6\" or \"r15\"",
+			"Moved torso blocks 0.1 stud upward (torsoUp = 0.1)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V53",
+		lines = 3367,
+		added = {
+			"Set torso block upward offset to 0.050 studs (torsoUp)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V52",
+		lines = 3359,
+		added = {
+			"Added another 0.010 studs upward to torso blocks (0.035 total)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V51",
+		lines = 3351,
+		added = {
+			"Added 0.010 studs upward to torso blocks (0.025 total)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V50",
+		lines = 3343,
+		added = {
+			"Pulled torso blocks another 0.005 studs upward (0.015 total)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V49",
+		lines = 3335,
+		added = {
+			"Pulled torso blocks another 0.005 studs upward (0.01 total)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V48",
+		lines = 3327,
+		added = {
+			"Pulled torso blocks 0.005 studs upward (torsoUp)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V47",
+		lines = 3315,
+		added = {
+			"Pulled the 2-brick head 0.05 studs down",
+			"Pulled the top torso slightly upward (topTorsoUp)",
+		},
+		removed = {
+			"0.1-stud upward head shift",
+		},
+	},
+	{
+		ver = "V46",
+		lines = 3303,
+		added = {
+			"Connected lower and upper torso blocks closer together to close torso seam gaps",
+			"Set the 2-brick head offset to 0.1 stud up",
+		},
+		removed = {
+			"0.3-stud downward head shift",
+		},
+	},
+	{
+		ver = "V45",
+		lines = 3291,
+		added = {
+			"Pulled the 2-brick head 0.3 studs down while keeping 0.72-stud side pull and untouched limbs",
+		},
+		removed = {},
+	},
+	{
+		ver = "V43",
+		lines = 3282,
+		added = {
+			"Tightened sideways (X) inward pull to 0.72 studs with slightly closer brick step",
+			"Pulled the 2-brick head slightly downward (headDown) toward the torso",
+		},
+		removed = {},
+	},
+	{
+		ver = "V42",
+		lines = 3270,
+		added = {
+			"Increased sideways (X) inward pull on torsos and head to 0.55 studs",
+			"Reduced head brick count to 2 bricks (addHead2) instead of 4",
+		},
+		removed = {
+			"4-brick head placement in Marching Block",
+		},
+	},
+	{
+		ver = "V41",
+		lines = 3249,
+		added = {
+			"Reverted radial pull and applied a 0.35-stud sideways (X) inward pull to both torsos and head in Marching Block",
+		},
+		removed = {
+			"0.75-stud radial pull on torsos and head",
+		},
+	},
+	{
+		ver = "V40",
+		lines = 3238,
+		added = {
+			"Increased Marching Block torso and head inward pull from 0.55 to 0.75 studs",
+		},
+		removed = {},
+	},
+	{
+		ver = "V39",
+		lines = 3230,
+		added = {
+			"Increased Marching Block torso and head inward pull from 0.35 to 0.55 studs",
+		},
+		removed = {},
+	},
+	{
+		ver = "V38",
+		lines = 3222,
+		added = {
+			"Increased Marching Block torso and head inward pull from 0.2 to 0.35 studs",
+		},
+		removed = {},
+	},
+	{
+		ver = "V37",
+		lines = 3212,
+		added = {
+			"Applied 0.2-stud inward offset only to torso(s) and head in Marching Block",
+		},
+		removed = {
+			"0.2-stud inward offset on legs and arms",
+		},
+	},
+	{
+		ver = "V36",
+		lines = 3201,
+		added = {
+			"Pulled Marching Block clone offsets 0.2 studs closer inward to tighten gaps",
+		},
+		removed = {},
+	},
+	{
+		ver = "V34",
+		lines = 3182,
+		added = {
+			"Turned the entire Text arrangement 180 degrees around Y as a single unified block",
+		},
+		removed = {},
+	},
+	{
+		ver = "V33",
+		lines = 3172,
+		added = {
+			"Ensured Text arrangement keeps front (-Z) facing forward away from you rather than toward you",
+		},
+		removed = {},
+	},
+	{
+		ver = "V32",
+		lines = 3163,
+		added = {
+			"Clarified Text arrangement orientation relative to frame and character facing direction",
+		},
+		removed = {},
+	},
+	{
+		ver = "V31",
+		lines = 3155,
+		added = {
+			"Oriented arrangement slots to face the front (-Z / forward direction) of your character",
+		},
+		removed = {},
+	},
+	{
+		ver = "V30",
+		lines = 3142,
+		added = {
+			"All arrangements face your live character orientation (charRot)",
+			"Continuous arrangement layout updates as you rotate",
+		},
+		removed = {
+			"Inward-only lookAt override that ignored your facing direction",
+		},
+	},
+	{
+		ver = "V25",
+		lines = 2878,
+		added = {
+			"Live brick size detection (getDetectedBrickSize) from held parts",
+			"Dynamic spacing & shape scaling for Text, Shrine, and domain bounds",
+			"Automatic brickSize sync when grabbing parts",
+		},
+		removed = {
+			"Hardcoded static brick size assumptions in arrangements",
+		},
+	},
+	{
+		ver = "V24",
+		lines = 2878,
+		added = {
+			"Direct live body-part mirroring (buildLiveClone16) without frame buffers",
+		},
+		removed = {
+			"marchMemBuckets and MAX_MARCH_MEM frame memorization tables",
+			"recordMemorizedAction and pickMemorizedFrame playback logic",
+		},
+	},
+	{
+		ver = "V23",
+		lines = 2878,
+		added = {
+			"Clean baseline build preserving Anti-Blind, Freeze command, and Anti-Glitch",
+		},
+		removed = {
+			"Non-working client anti-mute watcher (watchAntiMute)",
+		},
+	},
+	{
+		ver = "V22",
+		lines = 2878,
+		added = {
+			"Client-side chat UI & configuration guard (watchAntiMute)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V21",
+		lines = 2878,
+		added = {
+			"Freeze chat command: equips tools, sends ;disarm, and triggers instant respawn",
+		},
+		removed = {},
+	},
+	{
+		ver = "V20",
+		lines = 2878,
+		added = {
+			"Anti-Blind ScreenGui watcher in PlayerGui (forces Enabled = false)",
+		},
+		removed = {},
+	},
+	{
+		ver = "V19",
+		lines = 2878,
+		added = {
+			"Streamlined Marching Block formation mode",
+		},
+		removed = {
+			"Scatter mode, scatter chat triggers, and separate move tick GUI",
+		},
+	},
+}
+
+local function openRecentHistoryWindow()
+	local existing = guiParent and guiParent:FindFirstChild("BrickRecentHistory")
+	if existing then existing:Destroy() end
+
+	local histGui = make("ScreenGui", {
+		Name = "BrickRecentHistory",
+		ResetOnSpawn = false,
+		DisplayOrder = 1000,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, guiParent)
+
+	local hW, hH = 340, 440
+	local hPanel = make("Frame", {
+		Size = UDim2.fromOffset(hW, hH),
+		Position = UDim2.fromOffset((panel and panel.Position.X.Offset or 16) + PANEL_W + 12, panel and panel.Position.Y.Offset or 65),
+		BackgroundColor3 = THEME.bg,
+		BackgroundTransparency = 0.06,
+		ClipsDescendants = true,
+	}, histGui)
+	corner(hPanel, 12)
+	local hStroke = make("UIStroke", {Color = Color3.new(1, 1, 1), Thickness = 1.5, Transparency = 0.15}, hPanel)
+	local hStrokeGrad = make("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, THEME.accentBright),
+			ColorSequenceKeypoint.new(0.5, THEME.cyan),
+			ColorSequenceKeypoint.new(1, THEME.pink),
+		}),
+	}, hStroke)
+
+	local hGrid = make("Frame", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, ClipsDescendants = true, Active = false}, hPanel)
+	for x = 0, hW, GRID do
+		make("Frame", {Position = UDim2.fromOffset(x, 0), Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = THEME.accentBright, BackgroundTransparency = 0.9}, hGrid)
+	end
+	for y = 0, hH, GRID do
+		make("Frame", {Position = UDim2.fromOffset(0, y), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = THEME.accentBright, BackgroundTransparency = 0.9}, hGrid)
+	end
+	local hScan = make("Frame", {Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = THEME.cyan, BackgroundTransparency = 0.82}, hGrid)
+	make("UIGradient", {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.5, 0),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+	}, hScan)
+
+	coat(hPanel, 18, {THEME.cyan, THEME.accentBright, THEME.pink, THEME.purple})
+
+	local hVig = make("Frame", {Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.fromRGB(4, 4, 8), Active = false}, hPanel)
+	corner(hVig, 12)
+	make("UIGradient", {
+		Rotation = 90,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.5, 0.94),
+			NumberSequenceKeypoint.new(1, 0.4),
+		}),
+	}, hVig)
+
+	local hTop = make("Frame", {Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = THEME.header}, hPanel)
+	corner(hTop, 12)
+	local hLine = make("Frame", {Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = Color3.new(1, 1, 1)}, hTop)
+	local hGrad = make("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, THEME.accent),
+			ColorSequenceKeypoint.new(0.5, THEME.cyan),
+			ColorSequenceKeypoint.new(1, THEME.pink),
+		}),
+	}, hLine)
+
+	make("TextLabel", {
+		Position = UDim2.fromOffset(12, 5), Size = UDim2.new(1, -60, 0, 18),
+		Text = "RECENT HISTORY", TextColor3 = THEME.text,
+		Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
+	}, hTop)
+
+	make("TextLabel", {
+		Position = UDim2.fromOffset(12, 22), Size = UDim2.new(1, -60, 0, 16),
+		Text = "ADDED • REMOVED • LINES (V#)", TextColor3 = THEME.cyan,
+		Font = Enum.Font.GothamMedium, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left,
+	}, hTop)
+
+	local closeH = make("TextButton", {
+		Size = UDim2.fromOffset(26, 26), Position = UDim2.new(1, -34, 0, 9),
+		BackgroundColor3 = THEME.card, Text = "×", TextColor3 = THEME.text,
+		Font = Enum.Font.GothamBold, TextSize = 16,
+	}, hTop)
+	corner(closeH, 6)
+
+	local hScroll = make("ScrollingFrame", {
+		Position = UDim2.fromOffset(0, 46), Size = UDim2.new(1, 0, 1, -46),
+		BackgroundTransparency = 1, ScrollBarThickness = 6,
+		ScrollBarImageColor3 = THEME.accentBright,
+		CanvasSize = UDim2.new(0, 0, 0, 800),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+	}, hPanel)
+	local hList = make("UIListLayout", {Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, hScroll)
+	make("UIPadding", {PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 14), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 12)}, hScroll)
+	connect(hList:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+		hScroll.CanvasSize = UDim2.new(0, 0, 0, hList.AbsoluteContentSize.Y + 260)
+	end)
+
+	local order = 0
+	for _, entry in ipairs(RECENT_HISTORY_VERSIONS) do
+		order += 1
+		local linesText = {}
+		linesText[#linesText + 1] = string.format("%s  •  %d lines", entry.ver, entry.lines)
+		for _, item in ipairs(entry.added) do
+			linesText[#linesText + 1] = "+ Added: " .. item
+		end
+		for _, item in ipairs(entry.removed) do
+			linesText[#linesText + 1] = "- Removed: " .. item
+		end
+		local fullText = table.concat(linesText, "\n")
+		local estHeight = math.max(54, #linesText * 16 + 14)
+
+		local card = make("Frame", {
+			LayoutOrder = order,
+			Size = UDim2.new(1, 0, 0, estHeight),
+			BackgroundColor3 = THEME.card,
+			BackgroundTransparency = 0.12,
+		}, hScroll)
+		corner(card, 8)
+		make("UIStroke", {Color = THEME.accentBright, Transparency = 0.72, Thickness = 1}, card)
+
+		make("TextLabel", {
+			Position = UDim2.fromOffset(8, 6),
+			Size = UDim2.new(1, -16, 1, -12),
+			Text = fullText,
+			TextColor3 = THEME.text,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 11,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+		}, card)
+	end
+
+	local hDrag, hStart, hOrig = false, nil, nil
+	connect(hTop.InputBegan, function(input)
+		if isPress(input) then
+			hDrag, hStart, hOrig = true, input.Position, hPanel.Position
+		end
+	end)
+	connect(UIS.InputChanged, function(input)
+		if hDrag and isMove(input) then
+			local d = input.Position - hStart
+			hPanel.Position = UDim2.fromOffset(hOrig.X.Offset + d.X, hOrig.Y.Offset + d.Y)
+		end
+	end)
+	connect(UIS.InputEnded, function(input)
+		if isPress(input) then hDrag = false end
+	end)
+
+	local animConn
+	animConn = connect(RunService.RenderStepped, function()
+		if not histGui.Parent then
+			if animConn then animConn:Disconnect() end
+			return
+		end
+		local now = os.clock()
+		hStrokeGrad.Rotation = (now * 45) % 360
+		hScan.Position = UDim2.new(0, 0, (now * 0.12) % 1, 0)
+		hGrad.Offset = Vector2.new(math.sin(now * 1.2) * 0.4, 0)
+	end)
+
+	connect(closeH.Activated, function()
+		if animConn then animConn:Disconnect() end
+		histGui:Destroy()
+	end)
+end
+
+task.defer(function() pcall(openRecentHistoryWindow) end)
+
+updateStatus()
